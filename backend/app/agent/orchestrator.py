@@ -808,6 +808,43 @@ class AgentOrchestrator:
                                 )
                                 continue
                             args = menu_check.sanitized_args
+                        elif tc.name == "preview_order":
+                            # Our orchestrator manages secondary high-value confirmation minting
+                            # strictly after explicit approval in a subsequent turn; reject any
+                            # LLM-initiated confirm_high_value_for_confirmation_id immediately
+                            # without executing preview_order or mutating pending session state.
+                            if args.get("confirm_high_value_for_confirmation_id") is not None:
+                                reason = (
+                                    "Secondary high-value confirmation cannot be triggered directly "
+                                    "through preview_order by the assistant. It must follow the "
+                                    "explicit multi-turn user approval workflow."
+                                )
+                                guardrail_events.append(
+                                    "Blocked LLM-initiated high-value confirmation mint on preview_order"
+                                )
+                                tool_traces.append(
+                                    AgentToolCallTrace(
+                                        tool_name=tc.name,
+                                        arguments=dict(args),
+                                        status="blocked",
+                                        error_code="HIGH_VALUE_CONFIRMATION_NOT_ALLOWED",
+                                    )
+                                )
+                                function_responses.append(
+                                    {
+                                        "call_id": call_id,
+                                        "name": tc.name,
+                                        "content": json.dumps(
+                                            {
+                                                "error": {
+                                                    "code": "HIGH_VALUE_CONFIRMATION_NOT_ALLOWED",
+                                                    "message": reason,
+                                                }
+                                            }
+                                        ),
+                                    }
+                                )
+                                continue
                         elif tc.name == "place_order":
                             # Never allow the LLM to forge or override the server-issued secondary confirmation ID.
                             args = dict(args)

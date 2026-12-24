@@ -427,3 +427,266 @@ def test_mcp_place_order_blocks_high_value_bypass_without_secondary_confirmation
         assert err_ok is False
         assert order["total_amount"] == 2401
         assert db_session.scalar(select(func.count(Order.id))) == 1
+
+
+def test_mcp_search_restaurants_filter_parity_with_rest(seeded_app) -> None:
+    """MCP search_restaurants exposes veg_type, price_band, max_eta with exact REST parity."""
+    with TestClient(seeded_app) as client:
+        _, token = _create_user_token(
+            client,
+            "mcp_filters@example.com",
+            lat=12.9716,
+            lng=77.5946,
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        for params in (
+            {"city": "Bengaluru", "veg_type": "nonveg", "price_band": 2, "limit": 50},
+            {"veg_type": "egg", "limit": 50},
+            {"veg_type": "veg", "limit": 50},
+            {"city": "Bengaluru", "max_eta": 30, "is_open": True, "limit": 50},
+            {"city": "Bengaluru", "price_band": 1, "max_eta": 35, "limit": 50},
+        ):
+            rest_res = client.get("/restaurants", params=params, headers=headers)
+            assert rest_res.status_code == 200
+            rest_body = rest_res.json()
+
+            is_err, mcp_body = _call_tool(
+                client,
+                "search_restaurants",
+                params,
+                bearer_token=token,
+            )
+            assert is_err is False, f"MCP error for {params}: {mcp_body}"
+            assert mcp_body["total"] == rest_body["total"]
+            assert [r["id"] for r in mcp_body["items"]] == [r["id"] for r in rest_body["items"]]
+
+        # Invalid filter values rejected cleanly with VALIDATION_ERROR.
+        err_pb, p_pb = _call_tool(client, "search_restaurants", {"price_band": 5}, bearer_token=token)
+        assert err_pb is True and p_pb["error"]["code"] == "VALIDATION_ERROR"
+        err_eta, p_eta = _call_tool(client, "search_restaurants", {"max_eta": 0}, bearer_token=token)
+        assert err_eta is True and p_eta["error"]["code"] == "VALIDATION_ERROR"
+
+        # max_eta without delivery coordinates rejected strictly with VALIDATION_ERROR (REST/MCP parity).
+        _, no_coord_signup = (
+            None,
+            client.post(
+                "/auth/signup",
+                json={
+                    "email": "mcp_nocoords@example.com",
+                    "password": "StrongPassword123!",
+                    "full_name": "No Coords",
+                },
+            ).json()["access_token"],
+        )
+        err_nc_mcp, p_nc_mcp = _call_tool(
+            client,
+            "search_restaurants",
+            {"city": "Bengaluru", "max_eta": 30},
+            bearer_token=no_coord_signup,
+        )
+        assert err_nc_mcp is True
+        assert p_nc_mcp["error"]["code"] == "VALIDATION_ERROR"
+        assert "coordinates" in p_nc_mcp["error"]["message"].lower()
+
+        # Unauthenticated max_eta (no coordinates) also rejected with VALIDATION_ERROR.
+        err_unauth_eta, p_unauth_eta = _call_tool(
+            client,
+            "search_restaurants",
+            {"city": "Bengaluru", "max_eta": 30},
+            bearer_token=None,
+        )
+        assert err_unauth_eta is True
+        assert p_unauth_eta["error"]["code"] == "VALIDATION_ERROR"
+
+        # Search without max_eta still works when coordinates are missing.
+        err_no_eta, body_no_eta = _call_tool(
+            client,
+            "search_restaurants",
+            {"city": "Bengaluru", "limit": 50},
+            bearer_token=no_coord_signup,
+        )
+        assert err_no_eta is False
+        assert body_no_eta["total"] == 20
+
+
+def test_mcp_allowed_hosts_configuration_and_dns_rebinding(
+    test_engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP_ALLOWED_HOSTS permits configured hosts while rejecting untrusted Host headers and wildcards."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.config import Settings
+    from app.main import create_app
+
+    # Wildcard / empty configurations must be rejected explicitly.
+    for bad in ("*", "*:*", ":*", "localhost,*", "   "):
+        with pytest.raises(ValueError):
+            Settings(mcp_allowed_hosts=bad).get_mcp_allowed_hosts()
+
+    testing_sf = sessionmaker(bind=test_engine, autocommit=False, autoflush=False, expire_on_commit=False)
+
+    monkeypatch.setenv(
+        "MCP_ALLOWED_HOSTS",
+        "127.0.0.1:*,localhost:*,twiggy-genie.example.com",
+    )
+    get_settings.cache_clear()
+    try:
+        app = create_app(session_factory=testing_sf)
+        with TestClient(app) as client:
+            for host in ("127.0.0.1:8000", "localhost:8000", "twiggy-genie.example.com"):
+                res = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": {"name": "host-check", "version": "1.0"},
+                        },
+                    },
+                    headers={**MCP_HEADERS, "Host": host},
+                )
+                assert res.status_code == 200, f"Expected 200 for allowed host {host}, got {res.status_code}"
+
+            evil = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "host-check", "version": "1.0"},
+                    },
+                },
+                headers={**MCP_HEADERS, "Host": "evil.example.com"},
+            )
+            assert evil.status_code == 421
+    finally:
+        get_settings.cache_clear()
+
+
+def test_mcp_external_high_value_two_stage_confirmation_workflow(
+    seeded_app, db_session: Session
+) -> None:
+    """External MCP-only client completes > ₹2,000 confirmation without calling REST endpoints."""
+    from app.models import Dish
+
+    with TestClient(seeded_app) as client:
+        _, token_owner = _create_user_token(client, "mcp_ext_hv@example.com", diet="veg")
+        _, token_other = _create_user_token(client, "mcp_ext_other@example.com", diet="veg")
+
+        # 1. Add 7 * D0001 = ₹2,401 (> ₹2,000) via MCP.
+        err, cart = _call_tool(client, "add_to_cart", {"dish_id": "D0001", "quantity": 7}, bearer_token=token_owner)
+        assert err is False and cart["total_amount"] == 2401
+
+        # 2. First preview_order() returns confirmation_id + next_step hint (0 orders placed).
+        err, preview = _call_tool(client, "preview_order", {}, bearer_token=token_owner)
+        assert err is False
+        conf_id = preview["confirmation_id"]
+        assert preview["requires_high_value_confirmation"] is True
+        assert "confirm_high_value_for_confirmation_id" in preview["next_step"]
+        assert db_session.scalar(select(func.count(Order.id))) == 0
+
+        # 3. Single confirmation still blocked.
+        err_blk, p_blk = _call_tool(client, "place_order", {"confirmation_id": conf_id}, bearer_token=token_owner)
+        assert err_blk is True and p_blk["error"]["code"] == "HIGH_VALUE_CONFIRMATION_REQUIRED"
+
+        # 4. Foreign user cannot mint a secondary confirmation for owner's preview.
+        err_for, p_for = _call_tool(
+            client,
+            "preview_order",
+            {"confirm_high_value_for_confirmation_id": conf_id},
+            bearer_token=token_other,
+        )
+        assert err_for is True and p_for["error"]["code"] == "FORBIDDEN"
+
+        # 5. Owner mints distinct high_value confirmation via MCP preview_order.
+        err_hv, hv = _call_tool(
+            client,
+            "preview_order",
+            {"confirm_high_value_for_confirmation_id": conf_id},
+            bearer_token=token_owner,
+        )
+        assert err_hv is False
+        hv_id = hv["high_value_confirmation_id"]
+        assert hv_id != conf_id
+
+        hv_row = db_session.get(OrderConfirmation, hv_id)
+        assert hv_row is not None
+        assert hv_row.confirmation_type == "high_value"
+        assert hv_row.parent_confirmation_id == conf_id
+        assert hv_row.quoted_total == 2401
+
+        # 6. Foreign user cannot use owner's high_value confirmation ID.
+        err_f_use, p_f_use = _call_tool(
+            client,
+            "place_order",
+            {"confirmation_id": conf_id, "high_value_confirmation_id": hv_id},
+            bearer_token=token_other,
+        )
+        assert err_f_use is True and p_f_use["error"]["code"] == "FORBIDDEN"
+
+        # 7. Price drift after mint invalidates placement.
+        dish = db_session.get(Dish, "D0001")
+        assert dish is not None
+        original_price = dish.price
+        dish.price = original_price + 10
+        db_session.commit()
+        err_drift, _ = _call_tool(
+            client,
+            "place_order",
+            {"confirmation_id": conf_id, "high_value_confirmation_id": hv_id},
+            bearer_token=token_owner,
+        )
+        assert err_drift is True
+        dish.price = original_price
+        db_session.commit()
+
+        # 8. Owner places order successfully with both valid IDs via MCP.
+        err_ok, order = _call_tool(
+            client,
+            "place_order",
+            {"confirmation_id": conf_id, "high_value_confirmation_id": hv_id},
+            bearer_token=token_owner,
+        )
+        assert err_ok is False
+        assert order["status"] == "PLACED"
+        assert order["total_amount"] == 2401
+        assert db_session.scalar(select(func.count(Order.id))) == 1
+
+        # 9. Reusing either confirmation ID fails.
+        err_reuse, _ = _call_tool(
+            client,
+            "place_order",
+            {"confirmation_id": conf_id, "high_value_confirmation_id": hv_id},
+            bearer_token=token_owner,
+        )
+        assert err_reuse is True
+
+        # 10. Expired secondary confirmation rejected via MCP.
+        assert _call_tool(client, "add_to_cart", {"dish_id": "D0001", "quantity": 7}, bearer_token=token_owner)[0] is False
+        err_p2, p2 = _call_tool(client, "preview_order", {}, bearer_token=token_owner)
+        assert err_p2 is False
+        err_hv2, hv2 = _call_tool(
+            client,
+            "preview_order",
+            {"confirm_high_value_for_confirmation_id": p2["confirmation_id"]},
+            bearer_token=token_owner,
+        )
+        assert err_hv2 is False
+        hv2_row = db_session.get(OrderConfirmation, hv2["high_value_confirmation_id"])
+        assert hv2_row is not None
+        hv2_row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        db_session.commit()
+        err_exp, p_exp = _call_tool(
+            client,
+            "place_order",
+            {"confirmation_id": p2["confirmation_id"], "high_value_confirmation_id": hv2["high_value_confirmation_id"]},
+            bearer_token=token_owner,
+        )
+        assert err_exp is True and p_exp["error"]["code"] == "HIGH_VALUE_CONFIRMATION_EXPIRED"

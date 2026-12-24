@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_optional_user
 from app.core.database import get_db
 from app.models import User
 from app.schemas.catalog import (
@@ -33,25 +33,47 @@ router = APIRouter(prefix="/restaurants", tags=["restaurants"])
 @router.get("", response_model=RestaurantListResponse)
 def search_restaurants(
     db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User | None, Depends(get_optional_user)] = None,
     city: str | None = Query(default=None, max_length=64),
     cuisine: str | None = Query(default=None, max_length=64),
     min_rating: float | None = Query(default=None, ge=0.0, le=5.0),
     is_open: bool | None = Query(default=None),
     search: str | None = Query(default=None, max_length=150),
+    veg_type: VegType | None = Query(default=None),
+    price_band: int | None = Query(default=None, ge=1, le=3),
+    max_eta: int | None = Query(default=None, ge=1),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> RestaurantListResponse:
-    """Search restaurants by city, cuisine, minimum rating, open status, and name."""
-    return list_restaurants(
-        db,
-        city=city,
-        cuisine=cuisine,
-        min_rating=min_rating,
-        is_open=is_open,
-        search=search,
-        limit=limit,
-        offset=offset,
-    )
+    """Search restaurants by city, cuisine, rating, availability, veg_type, price_band, max_eta, and name."""
+    delivery_lat: float | None = None
+    delivery_lng: float | None = None
+    if max_eta is not None and current_user is not None:
+        profile = get_or_create_profile(db, current_user)
+        delivery_lat = profile.delivery_lat
+        delivery_lng = profile.delivery_lng
+
+    try:
+        return list_restaurants(
+            db,
+            city=city,
+            cuisine=cuisine,
+            min_rating=min_rating,
+            is_open=is_open,
+            search=search,
+            veg_type=veg_type,
+            price_band=price_band,
+            max_eta=max_eta,
+            delivery_lat=delivery_lat,
+            delivery_lng=delivery_lng,
+            limit=limit,
+            offset=offset,
+        )
+    except CatalogValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.get("/{restaurant_id}", response_model=RestaurantResponse)

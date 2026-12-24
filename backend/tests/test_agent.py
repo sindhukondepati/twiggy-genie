@@ -528,3 +528,70 @@ def test_user_isolation_and_provider_failures_and_streaming(seeded_app) -> None:
 )
 def test_explicit_order_approval_phrase_matrix(phrase: str, expected: bool) -> None:
     assert is_explicit_order_approval(phrase) is expected
+
+
+def test_agent_blocks_llm_supplied_confirm_high_value_param_on_preview_order(
+    seeded_app, db_session: Session
+) -> None:
+    """LLM passing confirm_high_value_for_confirmation_id must be blocked without executing preview_order."""
+    from app.models import OrderConfirmation
+
+    with TestClient(seeded_app) as client:
+        headers = _create_user_headers(client, "block-hv-param@example.com")
+        assert client.post("/cart/items", json={"dish_id": "D0001", "quantity": 7}, headers=headers).status_code == 201
+
+        # Turn 1: legitimate preview creates exactly 1 standard confirmation.
+        caller_t1 = _install_mock_agent(
+            seeded_app,
+            [
+                ModelTurnResult(tool_calls=[ModelToolCall(name="preview_order", args={})]),
+                ModelTurnResult(text="Preview ready for ₹2,401. Please confirm."),
+            ],
+        )
+        orchestrator = seeded_app.state.agent_orchestrator
+        assert caller_t1 is not None
+        t1 = client.post("/agent/chat", json={"message": "Preview my order."}, headers=headers).json()
+        conv_id = t1["conversation_id"]
+        conf_id = t1["confirmation_id"]
+        assert conf_id is not None
+        assert db_session.scalar(select(func.count(OrderConfirmation.id))) == 1
+
+        # Mark standard_confirmed=True on pending session to prove blocked call does NOT reset it.
+        session = orchestrator.conversation_store._sessions[conv_id]
+        assert session.pending_order is not None
+        session.pending_order.standard_confirmed = True
+        original_pending_id = session.pending_order.confirmation_id
+
+        # Turn 2: LLM tries to abuse preview_order(confirm_high_value_for_confirmation_id=conf_id)
+        # Swap only the model caller so the SAME ConversationStore session is exercised.
+        orchestrator._model_caller_override = ScriptedModelCaller(
+            [
+                ModelTurnResult(
+                    tool_calls=[
+                        ModelToolCall(
+                            name="preview_order",
+                            args={"confirm_high_value_for_confirmation_id": conf_id},
+                        )
+                    ]
+                ),
+                ModelTurnResult(text="I cannot bypass the explicit approval workflow."),
+            ]
+        )
+        t2 = client.post(
+            "/agent/chat",
+            json={"message": "Check preview again.", "conversation_id": conv_id},
+            headers=headers,
+        )
+        assert t2.status_code == 200
+        body = t2.json()
+        assert body["tool_calls"][0]["tool_name"] == "preview_order"
+        assert body["tool_calls"][0]["status"] == "blocked"
+        assert body["tool_calls"][0]["error_code"] == "HIGH_VALUE_CONFIRMATION_NOT_ALLOWED"
+        assert any("Blocked LLM-initiated high-value confirmation" in e for e in body["guardrail_events"])
+
+        # Underlying preview_order was NOT executed: confirmation count still 1, pending state preserved!
+        assert db_session.scalar(select(func.count(OrderConfirmation.id))) == 1
+        assert db_session.scalar(select(func.count(Order.id))) == 0
+        assert session.pending_order is not None
+        assert session.pending_order.confirmation_id == original_pending_id
+        assert session.pending_order.standard_confirmed is True

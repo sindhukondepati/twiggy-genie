@@ -188,3 +188,177 @@ def test_delivery_eta_calculation_and_missing_coordinates(seeded_app) -> None:
         assert client.get("/restaurants/R002/eta?dish_id=D0001", headers=coords_headers).status_code == 404
         # Unknown restaurant rejected
         assert client.get("/restaurants/R999/eta", headers=coords_headers).status_code == 404
+
+
+def test_restaurant_veg_type_price_band_max_eta_and_pagination(
+    seeded_app, db_session: Session
+) -> None:
+    from app.models import Dish, Restaurant
+    from app.services.eta_service import build_delivery_eta
+
+    # Insert one strictly pure-veg restaurant with two veg dishes so veg_type='veg' is verified positively.
+    pure_veg = Restaurant(
+        id="R900",
+        name="Pure Sattvik Kitchen",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Strictly vegetarian test restaurant.",
+        lat=12.9716,
+        lng=77.5946,
+        rating=4.8,
+        open_hours="08:00-22:00",
+        is_open=True,
+        price_band=1,
+    )
+    db_session.add(pure_veg)
+    db_session.add_all(
+        [
+            Dish(
+                id="D9001",
+                restaurant_id="R900",
+                name="Plain Dosa",
+                veg_type="veg",
+                jain_friendly=True,
+                spice_level=1,
+                allergens=[],
+                price=120,
+                prep_minutes=10,
+                rating=4.7,
+            ),
+            Dish(
+                id="D9002",
+                restaurant_id="R900",
+                name="Idli Plate",
+                veg_type="veg",
+                jain_friendly=True,
+                spice_level=1,
+                allergens=[],
+                price=90,
+                prep_minutes=10,
+                rating=4.6,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    with TestClient(seeded_app) as client:
+        # Backward compatibility: no new filters returns all 121 restaurants (120 seed + R900).
+        all_res = client.get("/restaurants?limit=200")
+        assert all_res.status_code == 200
+        assert all_res.json()["total"] == 121
+
+        # Strict veg_type='veg': ONLY R900 (never falsely classifies mixed-menu seed restaurants).
+        veg_res = client.get("/restaurants?veg_type=veg&limit=200")
+        assert veg_res.status_code == 200
+        assert veg_res.json()["total"] == 1
+        assert [r["id"] for r in veg_res.json()["items"]] == ["R900"]
+
+        # veg_type='egg': 13 egg+veg (no-nonveg) seed restaurants.
+        egg_res = client.get("/restaurants?veg_type=egg&limit=200")
+        assert egg_res.status_code == 200
+        assert egg_res.json()["total"] == 13
+
+        # veg_type='nonveg': 107 nonveg-serving seed restaurants (78 + 29).
+        nonveg_res = client.get("/restaurants?veg_type=nonveg&limit=200")
+        assert nonveg_res.status_code == 200
+        assert nonveg_res.json()["total"] == 107
+
+        # Invalid veg_type rejected with 422.
+        assert client.get("/restaurants?veg_type=vegan").status_code == 422
+
+        # Supported price bands: 1 (29 + R900 = 30), 2 (56), 3 (35).
+        for pb, expected_total in ((1, 30), (2, 56), (3, 35)):
+            pb_res = client.get(f"/restaurants?price_band={pb}&limit=200")
+            assert pb_res.status_code == 200
+            assert pb_res.json()["total"] == expected_total
+            assert all(r["price_band"] == pb for r in pb_res.json()["items"])
+
+        # Invalid price bands rejected with 422.
+        assert client.get("/restaurants?price_band=0").status_code == 422
+        assert client.get("/restaurants?price_band=4").status_code == 422
+        assert client.get("/restaurants?price_band=cheap").status_code == 422
+
+        # Invalid max_eta rejected with 422.
+        assert client.get("/restaurants?max_eta=0").status_code == 422
+        assert client.get("/restaurants?max_eta=-10").status_code == 422
+
+        # Malformed Authorization header still returns 401 on optional-auth route.
+        assert (
+            client.get(
+                "/restaurants?max_eta=30",
+                headers={"Authorization": "Bearer invalid-token"},
+            ).status_code
+            == 401
+        )
+
+        # Missing coordinates + max_eta MUST fail strictly with HTTP 422 (no lower-bound fallback).
+        no_coords_headers = _create_user_headers(client, "fallback-eta@example.com")
+        missing_eta = client.get("/restaurants?max_eta=20", headers=no_coords_headers)
+        assert missing_eta.status_code == 422
+        assert "coordinates" in missing_eta.json()["detail"].lower()
+
+        # Unauthenticated max_eta (also no delivery coordinates) returns HTTP 422.
+        unauth_eta = client.get("/restaurants?max_eta=20")
+        assert unauth_eta.status_code == 422
+        assert "coordinates" in unauth_eta.json()["detail"].lower()
+
+        # Search WITHOUT max_eta still works normally when coordinates are missing.
+        no_eta_ok = client.get("/restaurants?city=Bengaluru&limit=200", headers=no_coords_headers)
+        assert no_eta_ok.status_code == 200
+        assert no_eta_ok.json()["total"] == 21
+
+        from sqlalchemy import func, select
+
+        # With coordinates: R900 at exact user location (12.9716, 77.5946) -> 10 + 5 = 15 min.
+        coords_headers = _create_user_headers(
+            client,
+            "with-coords-eta@example.com",
+            lat=12.9716,
+            lng=77.5946,
+        )
+        eta_res = client.get(
+            "/restaurants?city=Bengaluru&max_eta=25&limit=200",
+            headers=coords_headers,
+        )
+        assert eta_res.status_code == 200
+        eta_ids = [r["id"] for r in eta_res.json()["items"]]
+        assert "R900" in eta_ids
+        for row in eta_res.json()["items"]:
+            avg_p = round(
+                float(
+                    db_session.scalar(
+                        select(func.avg(Dish.prep_minutes)).where(Dish.restaurant_id == row["id"])
+                    )
+                )
+            )
+            check = build_delivery_eta(
+                restaurant_id=row["id"],
+                restaurant_lat=row["lat"],
+                restaurant_lng=row["lng"],
+                prep_minutes=avg_p,
+                prep_minutes_basis="restaurant_avg",
+                delivery_lat=12.9716,
+                delivery_lng=77.5946,
+            )
+            assert check.estimated_eta_minutes is not None and check.estimated_eta_minutes <= 25
+
+        # Combined filters + pagination: filtering happens before offset/limit, total remains exact.
+        full = client.get(
+            "/restaurants?city=Bengaluru&is_open=true&price_band=2&veg_type=nonveg&limit=200",
+            headers=coords_headers,
+        ).json()
+        page1 = client.get(
+            "/restaurants?city=Bengaluru&is_open=true&price_band=2&veg_type=nonveg&limit=2&offset=0",
+            headers=coords_headers,
+        ).json()
+        page2 = client.get(
+            "/restaurants?city=Bengaluru&is_open=true&price_band=2&veg_type=nonveg&limit=2&offset=2",
+            headers=coords_headers,
+        ).json()
+        assert full["total"] >= 4
+        assert page1["total"] == full["total"]
+        assert page2["total"] == full["total"]
+        assert len(page1["items"]) == 2
+        assert len(page2["items"]) == 2
+        assert [r["id"] for r in page1["items"]] == [r["id"] for r in full["items"][:2]]
+        assert [r["id"] for r in page2["items"]] == [r["id"] for r in full["items"][2:4]]

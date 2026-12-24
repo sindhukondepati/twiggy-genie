@@ -42,6 +42,20 @@ def get_current_user(
     return user
 
 
+def get_optional_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    db: Annotated[Session, Depends(get_db)],
+) -> User | None:
+    """Return authenticated User when Authorization header is present, else None.
+
+    If an Authorization header IS supplied, it must be a valid Bearer JWT for an
+    active user; malformed or expired tokens still raise HTTP 401.
+    """
+    if credentials is None:
+        return None
+    return get_current_user(credentials, db)
+
+
 def ensure_self_user_access(target_user_id: str, current_user: User) -> None:
     """Enforce strict object-level authorization so users only access their own records."""
     if target_user_id != current_user.id:

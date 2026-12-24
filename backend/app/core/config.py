@@ -40,6 +40,9 @@ class Settings(BaseSettings):
 
     mcp_server_url: str = "http://127.0.0.1:8000/mcp"
     mcp_timeout_seconds: float = 30.0
+    # Comma-separated Host header allowlist for FastMCP DNS rebinding protection.
+    # Supports exact hostnames ("mcp.example.com") or port wildcards ("127.0.0.1:*").
+    mcp_allowed_hosts: str = "127.0.0.1:*,localhost:*,[::1]:*,testserver"
     high_value_order_threshold: int = 2000
 
     # Evaluation token safeguard (Phase 8)
@@ -56,6 +59,28 @@ class Settings(BaseSettings):
         if "*" in origins:
             raise ValueError("CORS_ORIGINS cannot contain '*' when credentialed requests are enabled.")
         return origins
+
+    def get_mcp_allowed_hosts(self) -> list[str]:
+        """Parse comma-separated MCP Host allowlist; reject wildcards and empty lists."""
+        hosts = [item.strip() for item in self.mcp_allowed_hosts.split(",") if item.strip()]
+        if not hosts:
+            raise ValueError("MCP_ALLOWED_HOSTS cannot be empty.")
+        for host in hosts:
+            if host in ("*", "*:*", ":*"):
+                raise ValueError(f"MCP_ALLOWED_HOSTS cannot contain wildcard host '{host}'.")
+            if "*" in host and not host.endswith(":*"):
+                raise ValueError(
+                    f"MCP_ALLOWED_HOSTS entry '{host}' only supports trailing ':*' port wildcards."
+                )
+            if host.endswith(":*") and not host[:-2].strip():
+                raise ValueError(f"MCP_ALLOWED_HOSTS entry '{host}' is missing a base hostname.")
+        return list(dict.fromkeys(hosts))
+
+    def get_mcp_allowed_origins(self) -> list[str]:
+        """Build explicit origin allowlist for FastMCP without wildcard origins."""
+        defaults = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+        cors = self.get_cors_origins()
+        return list(dict.fromkeys(defaults + cors))
 
     model_config = SettingsConfigDict(
         env_file=BACKEND_DIR / ".env",

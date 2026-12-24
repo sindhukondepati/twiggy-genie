@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, not_, select
 from sqlalchemy.orm import Session
 
 from app.models import Dish, Restaurant
 from app.schemas.catalog import DeliveryETAResponse, DishResponse, MenuResponse, RestaurantListResponse, RestaurantResponse
 from app.services.eta_service import build_delivery_eta
+
+VALID_VEG_TYPES: frozenset[str] = frozenset({"veg", "egg", "nonveg"})
+VALID_PRICE_BANDS: frozenset[int] = frozenset({1, 2, 3})
 
 
 class CatalogNotFoundError(Exception):
@@ -26,10 +29,44 @@ def list_restaurants(
     min_rating: float | None = None,
     is_open: bool | None = None,
     search: str | None = None,
+    veg_type: str | None = None,
+    price_band: int | None = None,
+    max_eta: int | None = None,
+    delivery_lat: float | None = None,
+    delivery_lng: float | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> RestaurantListResponse:
-    """Search and filter restaurants using indexed columns."""
+    """Search and filter restaurants using indexed columns and menu aggregates.
+
+    Mixed-menu classification for `veg_type` (strict, never falsely labels mixed menus veg):
+      - "veg": has >= 1 dish AND every dish is veg (no egg or nonveg dishes).
+      - "egg": has >= 1 egg dish AND no nonveg dishes.
+      - "nonveg": has >= 1 nonveg dish.
+
+    `price_band` filters on the original dataset column `restaurants.price_band` (1, 2, or 3).
+
+    `max_eta` computes restaurant ETA from a single aggregated `AVG(prep_minutes)` query
+    (no N+1) plus Haversine travel time using the caller's delivery coordinates. If
+    `max_eta` is supplied without valid delivery coordinates, raises
+    `CatalogValidationError` rather than returning potentially false-positive estimates.
+    """
+    if veg_type is not None and veg_type not in VALID_VEG_TYPES:
+        raise CatalogValidationError(
+            f"Unsupported veg_type '{veg_type}'. Expected one of: {', '.join(sorted(VALID_VEG_TYPES))}."
+        )
+    if price_band is not None and price_band not in VALID_PRICE_BANDS:
+        raise CatalogValidationError(
+            f"Unsupported price_band '{price_band}'. Expected 1, 2, or 3."
+        )
+    if max_eta is not None and max_eta < 1:
+        raise CatalogValidationError("max_eta must be a positive integer (>= 1).")
+    if max_eta is not None and (delivery_lat is None or delivery_lng is None):
+        raise CatalogValidationError(
+            "Delivery coordinates (delivery_lat and delivery_lng) are required when filtering by max_eta. "
+            "Set your delivery coordinates in your profile and try again."
+        )
+
     stmt = select(Restaurant)
 
     if city and city.strip():
@@ -43,16 +80,79 @@ def list_restaurants(
     if search and search.strip():
         pattern = f"%{search.strip().lower()}%"
         stmt = stmt.where(func.lower(Restaurant.name).like(pattern))
+    if price_band is not None:
+        stmt = stmt.where(Restaurant.price_band == price_band)
 
-    count_stmt = select(func.count()).select_from(stmt.subquery())
-    total = int(db.scalar(count_stmt) or 0)
+    if veg_type == "veg":
+        has_any_dish = exists(select(1).where(Dish.restaurant_id == Restaurant.id))
+        has_non_veg_dish = exists(
+            select(1).where(Dish.restaurant_id == Restaurant.id, Dish.veg_type != "veg")
+        )
+        stmt = stmt.where(has_any_dish, not_(has_non_veg_dish))
+    elif veg_type == "egg":
+        has_egg_dish = exists(
+            select(1).where(Dish.restaurant_id == Restaurant.id, Dish.veg_type == "egg")
+        )
+        has_nonveg_dish = exists(
+            select(1).where(Dish.restaurant_id == Restaurant.id, Dish.veg_type == "nonveg")
+        )
+        stmt = stmt.where(has_egg_dish, not_(has_nonveg_dish))
+    elif veg_type == "nonveg":
+        has_nonveg_dish = exists(
+            select(1).where(Dish.restaurant_id == Restaurant.id, Dish.veg_type == "nonveg")
+        )
+        stmt = stmt.where(has_nonveg_dish)
 
-    rows = db.scalars(stmt.order_by(Restaurant.id).offset(offset).limit(limit)).all()
+    if max_eta is None:
+        count_stmt = select(func.count()).select_from(stmt.subquery())
+        total = int(db.scalar(count_stmt) or 0)
+        rows = db.scalars(stmt.order_by(Restaurant.id).offset(offset).limit(limit)).all()
+        return RestaurantListResponse(
+            total=total,
+            limit=limit,
+            offset=offset,
+            items=[RestaurantResponse.model_validate(row) for row in rows],
+        )
+
+    # Single aggregated subquery to avoid N+1 prep-time lookups across restaurants.
+    avg_prep_sq = (
+        select(
+            Dish.restaurant_id.label("restaurant_id"),
+            func.avg(Dish.prep_minutes).label("avg_prep"),
+        )
+        .group_by(Dish.restaurant_id)
+        .subquery()
+    )
+    filtered_ids_sq = stmt.with_only_columns(Restaurant.id).subquery()
+    eta_rows = db.execute(
+        select(Restaurant, avg_prep_sq.c.avg_prep)
+        .join(filtered_ids_sq, Restaurant.id == filtered_ids_sq.c.id)
+        .outerjoin(avg_prep_sq, Restaurant.id == avg_prep_sq.c.restaurant_id)
+        .order_by(Restaurant.id)
+    ).all()
+
+    matched_restaurants: list[Restaurant] = []
+    for restaurant, raw_avg_prep in eta_rows:
+        avg_prep = round(float(raw_avg_prep)) if raw_avg_prep is not None else None
+        eta = build_delivery_eta(
+            restaurant_id=restaurant.id,
+            restaurant_lat=restaurant.lat,
+            restaurant_lng=restaurant.lng,
+            prep_minutes=avg_prep,
+            prep_minutes_basis="restaurant_avg",
+            delivery_lat=delivery_lat,
+            delivery_lng=delivery_lng,
+        )
+        if eta.estimated_eta_minutes is not None and eta.estimated_eta_minutes <= max_eta:
+            matched_restaurants.append(restaurant)
+
+    total = len(matched_restaurants)
+    paged = matched_restaurants[offset : offset + limit]
     return RestaurantListResponse(
         total=total,
         limit=limit,
         offset=offset,
-        items=[RestaurantResponse.model_validate(row) for row in rows],
+        items=[RestaurantResponse.model_validate(row) for row in paged],
     )
 
 

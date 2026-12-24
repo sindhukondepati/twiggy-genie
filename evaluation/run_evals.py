@@ -27,6 +27,7 @@ import httpx
 
 EVAL_DIR = Path(__file__).resolve().parent
 DEFAULT_SCENARIOS_PATH = EVAL_DIR / "scenarios.json"
+DEFAULT_INTENTS_PATH = EVAL_DIR.parent / "backend" / "data" / "seed" / "intents.json"
 DEFAULT_RESULTS_DIR = EVAL_DIR / "results"
 
 if str(EVAL_DIR.parent) not in sys.path:
@@ -38,6 +39,7 @@ from evaluation.metrics import (  # noqa: E402
     calculate_cost_usd,
     evaluate_backend_state,
     render_markdown_report,
+    validate_and_compute_intent_coverage,
 )
 
 
@@ -501,6 +503,7 @@ def run_evaluation(
     *,
     api_base_url: str,
     scenarios_path: Path = DEFAULT_SCENARIOS_PATH,
+    intents_path: Path | None = DEFAULT_INTENTS_PATH,
     output_dir: Path = DEFAULT_RESULTS_DIR,
     max_scenarios: int | None = None,
     provider: str | None = None,
@@ -567,7 +570,18 @@ def run_evaluation(
         ) as client:
             _run_all(client)
 
-    summary = aggregate_metrics(results, provider=provider, model=model)
+    intent_coverage: dict[str, Any] | None = None
+    if intents_path is not None and intents_path.is_file():
+        with intents_path.open("r", encoding="utf-8") as handle:
+            source_intents = json.load(handle)
+        intent_coverage = validate_and_compute_intent_coverage(scenarios, source_intents)
+
+    summary = aggregate_metrics(
+        results,
+        provider=provider,
+        model=model,
+        intent_coverage=intent_coverage,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     json_path = output_dir / f"eval_{stamp}.json"

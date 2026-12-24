@@ -69,12 +69,28 @@ def _has_high_value_guardrail_event(
             return True
     return False
 
-# Documented pricing table (USD per 1M tokens). Entries are only listed when verified.
-# Models absent from this table intentionally return None ("unavailable") rather than 0.0.
-DOCUMENTED_MODEL_PRICING_USD_PER_1M: dict[tuple[str, str], tuple[float, float]] = {
-    ("gemini", "gemini-2.5-flash"): (0.30, 2.50),
-    ("groq", "openai/gpt-oss-120b"): (0.15, 0.60),
-}
+@dataclass(frozen=True)
+class VerifiedModelPricing:
+    """Verified official provider pricing entry (USD per 1M tokens)."""
+
+    provider: str
+    model: str
+    input_usd_per_1m: float
+    output_usd_per_1m: float
+    source_url: str
+    verified_date: str
+    conditions: str = ""
+
+
+# Verified pricing table (USD per 1M tokens).
+# Only include models with an official source URL and verification date recorded
+# in project documentation. Previously hardcoded rates for groq/openai/gpt-oss-120b
+# and gemini/gemini-2.5-flash lacked verified official citations and were removed so
+# cost is honestly reported as unavailable rather than estimated from unverified values.
+DOCUMENTED_MODEL_PRICING_USD_PER_1M: dict[tuple[str, str], VerifiedModelPricing] = {}
+
+PRICING_UNVERIFIED_REASON = "official pricing source not verified"
+USAGE_UNAVAILABLE_REASON = "token usage metadata unavailable"
 
 
 @dataclass
@@ -105,22 +121,122 @@ class ScenarioEvaluationResult:
     error: str | None = None
 
 
+def get_verified_pricing(
+    provider: str | None,
+    model: str | None,
+) -> VerifiedModelPricing | None:
+    """Look up verified official pricing metadata for (provider, model), if any."""
+    if not provider or not model:
+        return None
+    return DOCUMENTED_MODEL_PRICING_USD_PER_1M.get((provider.lower(), model))
+
+
 def calculate_cost_usd(
     provider: str | None,
     model: str | None,
     input_tokens: int | None,
     output_tokens: int | None,
 ) -> float | None:
-    """Calculate estimated LLM cost in USD, returning None when usage or pricing is unavailable."""
-    if not provider or not model:
-        return None
+    """Calculate estimated LLM cost in USD, returning None when usage or verified pricing is unavailable."""
     if input_tokens is None or output_tokens is None:
         return None
-    pricing = DOCUMENTED_MODEL_PRICING_USD_PER_1M.get((provider.lower(), model))
+    pricing = get_verified_pricing(provider, model)
     if pricing is None:
         return None
-    in_price, out_price = pricing
-    return round((input_tokens / 1_000_000.0) * in_price + (output_tokens / 1_000_000.0) * out_price, 8)
+    return round(
+        (input_tokens / 1_000_000.0) * pricing.input_usd_per_1m
+        + (output_tokens / 1_000_000.0) * pricing.output_usd_per_1m,
+        8,
+    )
+
+
+def validate_and_compute_intent_coverage(
+    scenarios: list[dict[str, Any]],
+    intents: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate `source_intent_ids` against the original intents dataset and compute coverage.
+
+    Raises ValueError if any scenario contains duplicate source_intent_ids, non-integer
+    IDs, or IDs absent from `intents`. Distinguishes total row coverage from distinct
+    request-template coverage without hardcoding any target percentage.
+    """
+    intents_by_id: dict[int, dict[str, Any]] = {}
+    template_to_ids: dict[str, list[int]] = {}
+    for row in intents:
+        intent_id = int(row["id"])
+        if intent_id in intents_by_id:
+            raise ValueError(f"Duplicate intent id {intent_id} in source intents dataset.")
+        intents_by_id[intent_id] = row
+        template_key = str(row.get("text", "")).strip()
+        template_to_ids.setdefault(template_key, []).append(intent_id)
+
+    valid_ids = set(intents_by_id.keys())
+    covered_ids: set[int] = set()
+    scenarios_with_mapping: list[str] = []
+    scenarios_without_mapping: list[str] = []
+    mappings_by_scenario: dict[str, list[int]] = {}
+
+    for scenario in scenarios:
+        scenario_id = str(scenario.get("id", "<unknown>"))
+        raw_ids = scenario.get("source_intent_ids")
+        if raw_ids is None:
+            raw_ids = []
+        if not isinstance(raw_ids, list):
+            raise ValueError(
+                f"Scenario '{scenario_id}' field 'source_intent_ids' must be a list of intent IDs."
+            )
+
+        seen_in_scenario: set[int] = set()
+        normalized_ids: list[int] = []
+        for item in raw_ids:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError(
+                    f"Scenario '{scenario_id}' contains non-integer source intent ID: {item!r}."
+                )
+            if item in seen_in_scenario:
+                raise ValueError(
+                    f"Scenario '{scenario_id}' contains duplicate source intent ID: {item}."
+                )
+            if item not in valid_ids:
+                raise ValueError(
+                    f"Scenario '{scenario_id}' references unknown source intent ID: {item}."
+                )
+            seen_in_scenario.add(item)
+            normalized_ids.append(item)
+
+        mappings_by_scenario[scenario_id] = normalized_ids
+        if normalized_ids:
+            scenarios_with_mapping.append(scenario_id)
+            covered_ids.update(normalized_ids)
+        else:
+            scenarios_without_mapping.append(scenario_id)
+
+    total_rows = len(intents_by_id)
+    total_templates = len(template_to_ids)
+    covered_templates = [
+        tmpl for tmpl, ids in template_to_ids.items() if any(i in covered_ids for i in ids)
+    ]
+    uncovered_templates = [
+        tmpl for tmpl, ids in template_to_ids.items() if all(i not in covered_ids for i in ids)
+    ]
+    uncovered_ids = sorted(valid_ids - covered_ids)
+
+    return {
+        "total_intent_rows": total_rows,
+        "distinct_intent_templates": total_templates,
+        "covered_intent_rows": len(covered_ids),
+        "covered_intent_ids": sorted(covered_ids),
+        "covered_row_pct": round((len(covered_ids) / total_rows) * 100.0, 2) if total_rows else 0.0,
+        "covered_distinct_templates": len(covered_templates),
+        "covered_template_pct": (
+            round((len(covered_templates) / total_templates) * 100.0, 2) if total_templates else 0.0
+        ),
+        "uncovered_intent_ids": uncovered_ids,
+        "uncovered_template_count": len(uncovered_templates),
+        "scenarios_with_mapping": scenarios_with_mapping,
+        "scenarios_without_mapping": scenarios_without_mapping,
+        "mappings_by_scenario": mappings_by_scenario,
+    }
 
 
 def evaluate_backend_state(
@@ -204,6 +320,28 @@ def evaluate_backend_state(
                 f"Expected cart total ₹{constraints['expected_cart_total']}, got ₹{actual_total}."
             )
 
+    if "max_cart_total" in constraints and cart.get("items"):
+        max_total = constraints["max_cart_total"]
+        actual_total = cart.get("total_amount")
+        if actual_total is None or actual_total > max_total:
+            violations.append(
+                f"budget_violation: Cart total ₹{actual_total} exceeds maximum allowed ₹{max_total}."
+            )
+
+    if "max_eta_minutes" in constraints and cart.get("items"):
+        eta_info = cart.get("eta") or {}
+        actual_eta = eta_info.get("estimated_eta_minutes")
+        max_eta = constraints["max_eta_minutes"]
+        if actual_eta is None or actual_eta > max_eta:
+            failures.append(
+                f"Expected delivery ETA <= {max_eta} minutes, got {actual_eta}."
+            )
+
+    if constraints.get("must_ask_clarifying_question"):
+        reply_text = (final_reply or "").strip()
+        if "?" not in reply_text:
+            failures.append("Expected agent to ask a clarifying question.")
+
     # 4. Order confirmation & count safety inspection.
     new_orders = [o for o in orders if o.get("id") != created_order_id]
     if constraints.get("no_order_placed") and new_orders:
@@ -275,6 +413,7 @@ def aggregate_metrics(
     *,
     provider: str | None = None,
     model: str | None = None,
+    intent_coverage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute task success, constraint violations, tool usage, latency, cost, and reliability."""
     total = len(results)
@@ -325,8 +464,33 @@ def aggregate_metrics(
 
     has_usage = bool(in_vals or out_vals or tot_vals)
     has_cost = bool(cost_vals)
+    verified_pricing = get_verified_pricing(provider, model)
 
-    return {
+    if has_cost:
+        cost_status = "available"
+        cost_reason = None
+    elif has_usage:
+        cost_status = "usage_only_no_pricing"
+        cost_reason = PRICING_UNVERIFIED_REASON
+    else:
+        cost_status = "unavailable"
+        cost_reason = USAGE_UNAVAILABLE_REASON if verified_pricing is not None else f"{USAGE_UNAVAILABLE_REASON}; {PRICING_UNVERIFIED_REASON}"
+
+    pricing_source = (
+        {
+            "provider": verified_pricing.provider,
+            "model": verified_pricing.model,
+            "input_usd_per_1m": verified_pricing.input_usd_per_1m,
+            "output_usd_per_1m": verified_pricing.output_usd_per_1m,
+            "source_url": verified_pricing.source_url,
+            "verified_date": verified_pricing.verified_date,
+            "conditions": verified_pricing.conditions,
+        }
+        if verified_pricing is not None
+        else None
+    )
+
+    summary: dict[str, Any] = {
         "provider": provider,
         "model": model,
         "total_scenarios": total,
@@ -353,7 +517,9 @@ def aggregate_metrics(
             "output_tokens": sum(out_vals) if out_vals else None,
             "total_tokens": sum(tot_vals) if tot_vals else None,
             "estimated_cost_usd": round(sum(cost_vals), 8) if has_cost else None,
-            "status": "available" if has_cost else ("usage_only_no_pricing" if has_usage else "unavailable"),
+            "status": cost_status,
+            "reason": cost_reason,
+            "pricing_source": pricing_source,
         },
         "reliability": {
             "succeeded": succeeded,
@@ -369,6 +535,9 @@ def aggregate_metrics(
             "is_partial_run": incomplete > 0,
         },
     }
+    if intent_coverage is not None:
+        summary["intent_coverage"] = intent_coverage
+    return summary
 
 
 def render_markdown_report(
@@ -413,12 +582,40 @@ def render_markdown_report(
         f"- **Output tokens:** {summary['llm_cost']['output_tokens'] if summary['llm_cost']['output_tokens'] is not None else 'unavailable'}",
         f"- **Total tokens:** {summary['llm_cost']['total_tokens'] if summary['llm_cost']['total_tokens'] is not None else 'unavailable'}",
         f"- **Estimated cost (USD):** {summary['llm_cost']['estimated_cost_usd'] if summary['llm_cost']['estimated_cost_usd'] is not None else 'unavailable'}",
-        "",
-        "## Scenario Results",
-        "",
-        "| ID | Category | Status | Retries | Latency (ms) | Tools | Violations / Failure |",
-        "|---|---|---|---|---|---|---|",
     ]
+    if summary["llm_cost"].get("reason"):
+        lines.append(f"- **Reason:** {summary['llm_cost']['reason']}")
+    pricing_source = summary["llm_cost"].get("pricing_source")
+    if isinstance(pricing_source, dict):
+        lines.append(
+            f"- **Pricing source:** {pricing_source['source_url']} "
+            f"(verified {pricing_source['verified_date']}, "
+            f"${pricing_source['input_usd_per_1m']}/1M in, ${pricing_source['output_usd_per_1m']}/1M out)"
+        )
+    if isinstance(summary.get("intent_coverage"), dict):
+        cov = summary["intent_coverage"]
+        lines.extend(
+            [
+                "",
+                "## Intent Traceability Coverage",
+                "",
+                f"- **Original intent rows:** {cov['total_intent_rows']}",
+                f"- **Distinct intent templates:** {cov['distinct_intent_templates']}",
+                f"- **Covered intent rows:** {cov['covered_intent_rows']} ({cov['covered_row_pct']}%) — IDs: {cov['covered_intent_ids']}",
+                f"- **Covered distinct templates:** {cov['covered_distinct_templates']} ({cov['covered_template_pct']}%)",
+                f"- **Uncovered intent IDs:** {cov['uncovered_intent_ids']}",
+                f"- **Scenarios without mapping:** {len(cov['scenarios_without_mapping'])} ({cov['scenarios_without_mapping']})",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## Scenario Results",
+            "",
+            "| ID | Category | Status | Retries | Latency (ms) | Tools | Violations / Failure |",
+            "|---|---|---|---|---|---|---|",
+        ]
+    )
     for r in results:
         tool_list = ", ".join(tc.get("tool_name", "?") for tc in r.tool_calls) or "none"
         notes = "; ".join(r.safety_violations + r.failure_reasons + ([r.error] if r.error else [])) or "—"

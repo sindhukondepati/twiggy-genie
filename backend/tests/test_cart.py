@@ -386,3 +386,218 @@ def test_concurrent_add_same_dish_to_active_cart(test_engine, db_session: Sessio
         assert final_cart.item_count == expected_qty
         assert final_cart.total_amount == expected_qty * 343
         assert len(final_cart.items) == 1
+
+
+def test_concurrent_first_time_active_cart_creation_postgresql(
+    test_engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two concurrent PostgreSQL sessions creating a user's first active cart converge on one row."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from sqlalchemy import event, func
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import Cart, User
+    from app.schemas.auth import SignupRequest
+    from app.services import cart_service
+    from app.services.auth_service import signup_user
+
+    if test_engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL partial unique index concurrency verification requires PostgreSQL.")
+
+    session_factory = sessionmaker(
+        bind=test_engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+
+    with session_factory() as setup_db:
+        auth = signup_user(
+            setup_db,
+            SignupRequest(
+                email="first-cart-race@example.com",
+                password="StrongPassword123!",
+                full_name="First Cart Race",
+            ),
+        )
+        user_id = auth.user.id
+        # Verify genuinely zero carts exist before the race.
+        initial_count = setup_db.scalar(
+            select(func.count()).select_from(Cart).where(Cart.user_id == user_id)
+        )
+        assert initial_count == 0
+
+    # Force both threads to observe "no active cart" before either inserts,
+    # guaranteeing a genuine PostgreSQL race against uq_carts_user_active.
+    real_query_active_cart = cart_service._query_active_cart
+    barrier = threading.Barrier(2, timeout=10)
+    thread_state = threading.local()
+
+    def _synchronized_query(db: Session, target_user_id: str, *, for_update: bool = False):
+        result = real_query_active_cart(db, target_user_id, for_update=for_update)
+        if result is None and not getattr(thread_state, "waited", False):
+            thread_state.waited = True
+            barrier.wait()
+        return result
+
+    monkeypatch.setattr(cart_service, "_query_active_cart", _synchronized_query)
+
+    unique_violations: list[str | None] = []
+
+    def _record_unique_violation(exception_context) -> None:
+        orig = exception_context.original_exception
+        sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+        if sqlstate == "23505":
+            diag = getattr(orig, "diag", None)
+            unique_violations.append(getattr(diag, "constraint_name", None))
+
+    event.listen(test_engine, "handle_error", _record_unique_violation)
+    try:
+        def _worker(_: int) -> tuple[str, str, str]:
+            with session_factory() as worker_db:
+                worker_user = worker_db.get(User, user_id)
+                assert worker_user is not None
+                cart = cart_service.get_or_create_active_cart(
+                    worker_db, worker_user, for_update=True
+                )
+                return (cart.id, cart.user_id, cart.status)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(_worker, [0, 1]))
+    finally:
+        event.remove(test_engine, "handle_error", _record_unique_violation)
+
+    assert len(results) == 2
+    assert results[0][0] == results[1][0]
+    assert all(r[1] == user_id and r[2] == "active" for r in results)
+    assert unique_violations == ["uq_carts_user_active"]
+
+    with session_factory() as verify_db:
+        active_carts = verify_db.scalars(
+            select(Cart).where(Cart.user_id == user_id, Cart.status == "active")
+        ).all()
+        assert len(active_carts) == 1
+        assert active_carts[0].id == results[0][0]
+
+
+def test_active_cart_sequential_reuse_and_per_user_isolation(db_session: Session) -> None:
+    """Sequential calls reuse the active cart; different users get independent active carts."""
+    from sqlalchemy import func
+
+    from app.models import Cart, User
+    from app.schemas.auth import SignupRequest
+    from app.services.auth_service import signup_user
+    from app.services.cart_service import get_or_create_active_cart
+
+    user_a = db_session.get(
+        User,
+        signup_user(
+            db_session,
+            SignupRequest(
+                email="reuse-a@example.com",
+                password="StrongPassword123!",
+                full_name="Reuse A",
+            ),
+        ).user.id,
+    )
+    user_b = db_session.get(
+        User,
+        signup_user(
+            db_session,
+            SignupRequest(
+                email="reuse-b@example.com",
+                password="StrongPassword123!",
+                full_name="Reuse B",
+            ),
+        ).user.id,
+    )
+    assert user_a is not None and user_b is not None
+
+    cart_a1 = get_or_create_active_cart(db_session, user_a)
+    cart_a2 = get_or_create_active_cart(db_session, user_a)
+    assert cart_a1.id == cart_a2.id
+
+    cart_b = get_or_create_active_cart(db_session, user_b)
+    assert cart_b.id != cart_a1.id
+    assert cart_b.status == "active"
+
+    # Non-active historical cart does not block creating a new active cart.
+    cart_a1.status = "checked_out"
+    db_session.commit()
+    cart_a3 = get_or_create_active_cart(db_session, user_a)
+    assert cart_a3.id != cart_a1.id
+    assert cart_a3.status == "active"
+
+    active_count_a = db_session.scalar(
+        select(func.count())
+        .select_from(Cart)
+        .where(Cart.user_id == user_a.id, Cart.status == "active")
+    )
+    assert active_count_a == 1
+
+
+def test_get_or_create_active_cart_propagates_unrelated_integrity_error(
+    db_session: Session,
+) -> None:
+    """Unrelated IntegrityError (e.g. FK violation) must not be swallowed."""
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models import User
+    from app.services.cart_service import get_or_create_active_cart
+
+    missing_user = User(
+        id="00000000-0000-0000-0000-000000000000",
+        email="ghost@example.com",
+        hashed_password="unused",
+        full_name="Ghost User",
+    )
+
+    with pytest.raises(IntegrityError):
+        get_or_create_active_cart(db_session, missing_user)
+
+    # Session must have been rolled back and remain usable after the failure.
+    assert db_session.execute(text("SELECT 1")).scalar() == 1
+
+
+def test_get_or_create_active_cart_reraises_if_winner_missing_after_conflict(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If uq_carts_user_active fires but no active cart exists after rollback, propagate the error."""
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models import User
+    from app.schemas.auth import SignupRequest
+    from app.services.auth_service import signup_user
+    from app.services.cart_service import get_or_create_active_cart
+
+    user = db_session.get(
+        User,
+        signup_user(
+            db_session,
+            SignupRequest(
+                email="missing-winner@example.com",
+                password="StrongPassword123!",
+                full_name="Missing Winner",
+            ),
+        ).user.id,
+    )
+    assert user is not None
+
+    class _FakeDiag:
+        constraint_name = "uq_carts_user_active"
+
+    class _FakePgUniqueError(Exception):
+        sqlstate = "23505"
+        diag = _FakeDiag()
+
+    def _fail_commit() -> None:
+        raise IntegrityError("INSERT INTO carts", {}, _FakePgUniqueError("duplicate key"))
+
+    monkeypatch.setattr(db_session, "commit", _fail_commit)
+
+    with pytest.raises(IntegrityError) as exc_info:
+        get_or_create_active_cart(db_session, user)
+    assert "uq_carts_user_active" in str(getattr(exc_info.value.orig, "diag").constraint_name)

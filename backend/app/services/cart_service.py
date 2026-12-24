@@ -13,6 +13,7 @@ from app.services.eta_service import build_delivery_eta
 from app.services.profile_service import get_or_create_profile
 
 MAX_ITEM_QUANTITY = 100
+ACTIVE_CART_UNIQUE_INDEX = "uq_carts_user_active"
 
 
 class CartNotFoundError(Exception):
@@ -93,11 +94,32 @@ def _load_cart_with_items(db: Session, cart_id: str, *, for_update: bool = False
     return db.scalar(stmt)
 
 
-def get_or_create_active_cart(db: Session, user: User, *, for_update: bool = False) -> Cart:
-    """Return the authenticated user's active cart, creating one if absent."""
+def _is_active_cart_unique_violation(exc: IntegrityError) -> bool:
+    """Return True only for uniqueness conflicts on the active-cart partial index."""
+    orig = exc.orig
+    if orig is None:
+        return False
+
+    # PostgreSQL (psycopg v3 / psycopg2) unique_violation SQLSTATE is 23505.
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate == "23505":
+        diag = getattr(orig, "diag", None)
+        constraint_name = getattr(diag, "constraint_name", None)
+        if constraint_name is not None:
+            return constraint_name == ACTIVE_CART_UNIQUE_INDEX
+        return ACTIVE_CART_UNIQUE_INDEX in str(orig)
+
+    # SQLite fallback text for partial unique index on carts(user_id).
+    orig_lower = str(orig).lower()
+    if "unique constraint failed: carts.user_id" in orig_lower:
+        return True
+    return False
+
+
+def _query_active_cart(db: Session, user_id: str, *, for_update: bool = False) -> Cart | None:
     stmt = (
         select(Cart)
-        .where(Cart.user_id == user.id, Cart.status == "active")
+        .where(Cart.user_id == user_id, Cart.status == "active")
         .order_by(Cart.created_at.desc())
         .execution_options(populate_existing=True)
         .options(
@@ -107,13 +129,34 @@ def get_or_create_active_cart(db: Session, user: User, *, for_update: bool = Fal
     )
     if for_update and _supports_for_update(db):
         stmt = stmt.with_for_update(of=Cart)
-    cart = db.scalar(stmt)
+    return db.scalar(stmt)
+
+
+def get_or_create_active_cart(db: Session, user: User, *, for_update: bool = False) -> Cart:
+    """Return the authenticated user's active cart, creating one if absent.
+
+    Recovers safely when concurrent first-time requests race on the
+    `uq_carts_user_active` partial unique index by rolling back the failed
+    transaction and reloading the winning active cart.
+    """
+    user_id = user.id
+    cart = _query_active_cart(db, user_id, for_update=for_update)
     if cart is not None:
         return cart
 
-    cart = Cart(user_id=user.id, status="active")
+    cart = Cart(user_id=user_id, status="active")
     db.add(cart)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if not _is_active_cart_unique_violation(exc):
+            raise
+        existing = _query_active_cart(db, user_id, for_update=for_update)
+        if existing is None:
+            raise
+        return existing
+
     loaded = _load_cart_with_items(db, cart.id, for_update=for_update)
     assert loaded is not None
     return loaded

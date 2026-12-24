@@ -128,6 +128,7 @@ def create_eval_token(
     )
 
     return EvalTokenResponse(
+        token=auth_res.access_token,
         access_token=auth_res.access_token,
         token_type=auth_res.token_type,
         expires_in=auth_res.expires_in,

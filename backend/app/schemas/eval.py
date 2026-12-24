@@ -39,8 +39,13 @@ class EvalTokenRequest(BaseModel):
 
 
 class EvalTokenResponse(BaseModel):
-    """Response containing a fresh Bearer JWT and created eval user/profile."""
+    """Response containing a fresh Bearer JWT and created eval user/profile.
 
+    Exposes both `token` (external evaluator contract) and `access_token`
+    (backward-compatible OAuth2-style field) with the exact same JWT value.
+    """
+
+    token: str
     access_token: str
     token_type: str = "bearer"
     expires_in: int

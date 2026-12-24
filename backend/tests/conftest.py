@@ -68,8 +68,14 @@ def db_session(test_engine: Engine) -> Generator[Session, None, None]:
 
 
 @pytest.fixture()
-def test_app(db_session: Session):
-    app = create_app()
+def test_app(test_engine: Engine, db_session: Session):
+    testing_session_local = sessionmaker(
+        bind=test_engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    app = create_app(session_factory=testing_session_local)
 
     def _override_get_db() -> Generator[Session, None, None]:
         yield db_session

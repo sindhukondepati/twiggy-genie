@@ -53,6 +53,15 @@ class Order(TimestampMixin, Base):
     delivery_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
     estimated_eta_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    placed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    preparing_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    out_for_delivery_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancellation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     user: Mapped["User"] = relationship(back_populates="orders")
     restaurant: Mapped["Restaurant"] = relationship(back_populates="orders")
@@ -113,11 +122,23 @@ class OrderConfirmation(TimestampMixin, Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
-    order_id: Mapped[str] = mapped_column(
+    order_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("orders.id", ondelete="CASCADE"),
         index=True,
-        nullable=False,
+        nullable=True,
+    )
+    cart_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("carts.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    parent_confirmation_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("order_confirmations.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
     )
     user_id: Mapped[str] = mapped_column(
         String(36),
@@ -138,5 +159,5 @@ class OrderConfirmation(TimestampMixin, Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    order: Mapped["Order"] = relationship(back_populates="confirmations")
+    order: Mapped["Order | None"] = relationship(back_populates="confirmations")
     user: Mapped["User"] = relationship(back_populates="order_confirmations")

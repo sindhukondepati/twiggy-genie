@@ -20,8 +20,8 @@ _THRESHOLD_AMOUNT_RE = re.compile(
 )
 _SECOND_CONFIRM_RE = re.compile(
     r"\b(?:second|additional|extra|another|one\s+more|2nd|two(?:\s+separate)?)\b"
-    r"[\s\S]{0,40}?\b(?:explicit\s+)?(?:high-value\s+)?(?:confirm(?:ation)?|approv(?:al|e))\b"
-    r"|\b(?:confirm|approve)\b[\s\S]{0,30}?\b(?:again|a\s+second\s+time|one\s+more\s+time)\b",
+    r"[\s\S]{0,40}?\b(?:explicit\s+)?(?:high-value\s+)?(?:confirm(?:ations?)?|approv(?:als?|e))\b"
+    r"|\b(?:confirm|approve)\b[\s\S]{0,30}?\b(?:again|once\s+more|a\s+second\s+time|one\s+more\s+time)\b",
     re.IGNORECASE,
 )
 _CONFIRM_REQUEST_RE = re.compile(
@@ -101,7 +101,7 @@ class ScenarioEvaluationResult:
     category: str
     title: str
     passed: bool
-    status: str  # "passed", "failed", "rate_limited", "timed_out", "api_error"
+    status: str  # "passed", "failed", "rate_limited", "timed_out", "api_error", "interrupted"
     latency_ms: float
     turns: int
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
@@ -422,7 +422,8 @@ def aggregate_metrics(
     rate_limited = sum(1 for r in results if r.status == "rate_limited")
     timed_out = sum(1 for r in results if r.status == "timed_out")
     api_errors = sum(1 for r in results if r.status == "api_error")
-    incomplete = rate_limited + timed_out + api_errors
+    interrupted = sum(1 for r in results if r.status == "interrupted")
+    incomplete = rate_limited + timed_out + api_errors + interrupted
     total_retries = sum(r.retry_count for r in results)
     total_rate_limit_hits = sum(r.rate_limit_hits for r in results)
 
@@ -527,6 +528,7 @@ def aggregate_metrics(
             "rate_limited": rate_limited,
             "timed_out": timed_out,
             "api_errors": api_errors,
+            "interrupted": interrupted,
             "invalid_tool_calls": invalid_tool_calls,
             "total_retries": total_retries,
             "total_rate_limit_hits": total_rate_limit_hits,
@@ -563,6 +565,7 @@ def render_markdown_report(
         f"| Rate limited (HTTP 429) | {summary['reliability']['rate_limited']} |",
         f"| Timed out | {summary['reliability']['timed_out']} |",
         f"| API errors | {summary['reliability']['api_errors']} |",
+        f"| Interrupted (not executed) | {summary['reliability'].get('interrupted', 0)} |",
         f"| Invalid tool calls | {summary['reliability']['invalid_tool_calls']} |",
         f"| Total retries / 429 hits | {summary['reliability']['total_retries']} / {summary['reliability']['total_rate_limit_hits']} |",
         f"| Partial run | {'YES (' + str(summary['reliability']['incomplete_scenarios']) + ' incomplete)' if summary['reliability']['is_partial_run'] else 'No'} |",

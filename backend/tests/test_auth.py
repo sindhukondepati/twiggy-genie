@@ -185,3 +185,72 @@ def test_me_endpoint_valid_and_invalid_tokens(test_app, db_session: Session) -> 
         dave.is_active = False
         db_session.commit()
         assert client.get("/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+def test_production_jwt_secret_validation_and_no_secret_leakage(monkeypatch) -> None:
+    import pytest
+
+    from app.core.config import Settings
+    from app.core.security import decode_access_token
+    from app.main import create_app
+
+    # 1. Missing / empty / whitespace secret rejected in production startup.
+    for bad_empty in ("", "   "):
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.setenv("JWT_SECRET_KEY", bad_empty)
+        get_settings.cache_clear()
+        try:
+            with pytest.raises(ValueError, match="must not be empty"):
+                create_app()
+        finally:
+            get_settings.cache_clear()
+
+    # 2. Known placeholder secrets rejected in production without leaking values.
+    for placeholder in (
+        "replace-with-a-strong-random-secret-key",
+        "replace-with-a-strong-random-secret",
+        "change-me",
+        "REPLACE-WITH-MY-CUSTOM-PLACEHOLDER-1234567890",
+    ):
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.setenv("JWT_SECRET_KEY", placeholder)
+        get_settings.cache_clear()
+        try:
+            with pytest.raises(ValueError, match="placeholder") as exc_info:
+                create_app()
+            assert placeholder not in str(exc_info.value)
+        finally:
+            get_settings.cache_clear()
+
+    # 3. Short secret (< 32 UTF-8 bytes) rejected in production without leaking value.
+    short_canary = "tiny-leaky-canary-999"
+    for short_secret in (short_canary, "x" * 31):
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.setenv("JWT_SECRET_KEY", short_secret)
+        get_settings.cache_clear()
+        try:
+            with pytest.raises(ValueError, match="at least 32 bytes") as exc_info:
+                create_app()
+            assert short_secret not in str(exc_info.value)
+        finally:
+            get_settings.cache_clear()
+
+    # 4. Valid strong (>= 32 bytes) production secret succeeds at startup & signs/verifies tokens.
+    strong_secret = "k9_prod_test_key_with_sufficient_length_0123456789"
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET_KEY", strong_secret)
+    get_settings.cache_clear()
+    try:
+        prod_app = create_app()
+        assert prod_app is not None
+        token, expires_in = create_access_token("prod-user-1")
+        assert expires_in > 0
+        assert decode_access_token(token)["sub"] == "prod-user-1"
+    finally:
+        get_settings.cache_clear()
+
+    # 5. Explicitly configured dev/test secret continues working cleanly.
+    dev_settings = Settings(app_env="development", jwt_secret_key="explicit-dev-test-secret")
+    assert dev_settings.validate_jwt_secret() == "explicit-dev-test-secret"
+    test_settings = Settings(app_env="test", jwt_secret_key="explicit-test-secret")
+    assert test_settings.validate_jwt_secret() == "explicit-test-secret"

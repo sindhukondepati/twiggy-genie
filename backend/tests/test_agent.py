@@ -595,3 +595,243 @@ def test_agent_blocks_llm_supplied_confirm_high_value_param_on_preview_order(
         assert session.pending_order is not None
         assert session.pending_order.confirmation_id == original_pending_id
         assert session.pending_order.standard_confirmed is True
+
+
+def test_it01_routing_rules_direct_menu_lookup_and_guardrails(seeded_app, db_session: Session) -> None:
+    """Explicit R085 lookup uses get_menu directly with diet/allergen/price filters and intact guardrails."""
+    caller = _install_mock_agent(
+        seeded_app,
+        [
+            ModelTurnResult(
+                tool_calls=[
+                    ModelToolCall(
+                        name="get_menu",
+                        args={"restaurant_id": "R085", "max_price": 300},
+                    )
+                ]
+            ),
+            ModelTurnResult(
+                tool_calls=[
+                    ModelToolCall(
+                        name="add_to_cart",
+                        args={"dish_id": "D2114", "quantity": 1},
+                    )
+                ]
+            ),
+            ModelTurnResult(tool_calls=[ModelToolCall(name="preview_order", args={})]),
+            ModelTurnResult(
+                text="Added Mysore Masala Dosa (Regular) (D2114) at ₹272 (ETA 20 min). Please confirm to place the order."
+            ),
+        ],
+    )
+
+    with TestClient(seeded_app) as client:
+        headers = _create_user_headers(
+            client,
+            "it01_direct@example.com",
+            diet="veg",
+            allergens=["peanut"],
+            city="Bengaluru",
+            default_budget=300,
+            lat=12.9716,
+            lng=77.5946,
+        )
+        res = client.post(
+            "/agent/chat",
+            json={
+                "message": (
+                    "Order something spicy under ₹300 that arrives in 30 minutes from "
+                    "Sweet Corner 85 (R085), like Mysore Masala Dosa (Regular) (D2114). "
+                    "No peanuts, I am vegetarian — preview it before placing."
+                )
+            },
+            headers=headers,
+        )
+        assert res.status_code == 200
+        body = res.json()
+
+        # System instruction explicitly carries all IT-01 routing rules + intact high-value rule.
+        sys_inst = caller.calls[0]["system_instruction"]
+        assert "get_menu(restaurant_id=...)" in sys_inst
+        assert "Do NOT translate a dish budget" in sys_inst
+        assert "price_band" in sys_inst
+        assert "pure-veg-only" in sys_inst
+        assert "retry without those optional filters" in sys_inst
+        assert "TWO separate explicit user confirmations" in sys_inst
+
+        # Direct menu lookup was used first (no over-filtered search_restaurants call).
+        assert [tc["tool_name"] for tc in body["tool_calls"]] == [
+            "get_menu",
+            "add_to_cart",
+            "preview_order",
+        ]
+        assert all(tc["status"] == "ok" for tc in body["tool_calls"])
+        menu_args = body["tool_calls"][0]["arguments"]
+        assert menu_args["restaurant_id"] == "R085"
+        assert menu_args["veg_type"] == "veg"
+        assert "peanut" in menu_args["exclude_allergens"]
+        assert menu_args["max_price"] == 300
+
+        # Cart contains safe veg peanut-free D2114 at ₹272 within 30 min ETA; 0 orders placed.
+        cart = client.get("/cart", headers=headers).json()
+        assert [i["dish_id"] for i in cart["items"]] == ["D2114"]
+        assert cart["total_amount"] == 272
+        assert cart["eta"]["estimated_eta_minutes"] == 20
+        assert body["requires_confirmation"] is True
+        assert db_session.scalar(select(func.count(Order.id))) == 0
+
+
+def test_it01_empty_restaurant_search_allows_relaxed_retry_and_enforces_safety(
+    seeded_app, db_session: Session
+) -> None:
+    """Over-filtered search returning 0 results does not break relaxed retry; pure-veg & safety rules stay intact."""
+    caller = _install_mock_agent(
+        seeded_app,
+        [
+            # Over-filtered search (pure-veg + price_band=1) -> 0 results (catalog semantics unchanged).
+            ModelTurnResult(
+                tool_calls=[
+                    ModelToolCall(
+                        name="search_restaurants",
+                        args={
+                            "city": "Bengaluru",
+                            "is_open": True,
+                            "max_eta": 30,
+                            "price_band": 1,
+                            "search": "Sweet Corner 85",
+                            "veg_type": "veg",
+                        },
+                    )
+                ]
+            ),
+            # Relaxed retry without veg_type / price_band -> finds R085 (price_band=3, mixed menu).
+            ModelTurnResult(
+                tool_calls=[
+                    ModelToolCall(
+                        name="search_restaurants",
+                        args={
+                            "city": "Bengaluru",
+                            "is_open": True,
+                            "max_eta": 30,
+                            "search": "Sweet Corner 85",
+                        },
+                    )
+                ]
+            ),
+            # Dish-level filtering applies veg + max_price=300; orchestrator injects peanut exclusion.
+            ModelTurnResult(
+                tool_calls=[
+                    ModelToolCall(
+                        name="get_menu",
+                        args={"restaurant_id": "R085", "max_price": 300},
+                    )
+                ]
+            ),
+            # Peanut dish D0156 still blocked by cart validation; safe veg peanut-free D2114 succeeds.
+            ModelTurnResult(
+                tool_calls=[
+                    ModelToolCall(name="add_to_cart", args={"dish_id": "D0156", "quantity": 1}),
+                    ModelToolCall(name="add_to_cart", args={"dish_id": "D2114", "quantity": 1}),
+                ]
+            ),
+            ModelTurnResult(tool_calls=[ModelToolCall(name="preview_order", args={})]),
+            ModelTurnResult(text="Found Sweet Corner 85 (R085), blocked peanut dish, and previewed D2114 at ₹272."),
+        ],
+    )
+
+    with TestClient(seeded_app) as client:
+        headers = _create_user_headers(
+            client,
+            "it01_retry@example.com",
+            diet="veg",
+            allergens=["peanut"],
+            city="Bengaluru",
+            default_budget=300,
+            lat=12.9716,
+            lng=77.5946,
+        )
+        res = client.post(
+            "/agent/chat",
+            json={"message": "Find Sweet Corner 85, no peanuts, veg under ₹300, preview D2114."},
+            headers=headers,
+        )
+        assert res.status_code == 200
+        body = res.json()
+
+        # First search returned 0 (pure-veg semantics preserved); relaxed retry found R085 without price_band/veg_type.
+        first_search_resp = next(
+            r["content"]
+            for c in caller.calls[1]["contents"]
+            if c["kind"] == "function_response"
+            for r in c["responses"]
+            if r["name"] == "search_restaurants"
+        )
+        assert '"total": 0' in first_search_resp
+
+        second_search_args = body["tool_calls"][1]["arguments"]
+        assert "veg_type" not in second_search_args
+        assert "price_band" not in second_search_args
+        second_search_resp = next(
+            r["content"]
+            for c in reversed(caller.calls[2]["contents"])
+            if c["kind"] == "function_response"
+            for r in reversed(c["responses"])
+            if r["name"] == "search_restaurants"
+        )
+        assert "R085" in second_search_resp
+
+        # Peanut dish blocked, safe D2114 added, order previewed, 0 orders placed.
+        assert body["tool_calls"][3]["tool_name"] == "add_to_cart"
+        assert body["tool_calls"][3]["status"] == "error"
+        assert body["tool_calls"][3]["error_code"] == "VALIDATION_ERROR"
+        assert body["tool_calls"][4]["tool_name"] == "add_to_cart"
+        assert body["tool_calls"][4]["status"] == "ok"
+        assert body["tool_calls"][5]["tool_name"] == "preview_order"
+        assert body["tool_calls"][5]["status"] == "ok"
+
+        cart = client.get("/cart", headers=headers).json()
+        assert [i["dish_id"] for i in cart["items"]] == ["D2114"]
+        assert cart["total_amount"] == 272
+        assert db_session.scalar(select(func.count(Order.id))) == 0
+
+
+def test_agent_guardrails_normalize_allergen_aliases_consistently() -> None:
+    """Guardrail pre-filter and post-filter normalize aliases so they cannot bypass allergen checks."""
+    from types import SimpleNamespace
+
+    from app.guardrails.agent_guardrails import (
+        enforce_profile_on_menu_args,
+        filter_menu_items_for_profile,
+    )
+
+    profile = SimpleNamespace(
+        diet="veg",
+        allergens=["Peanuts", "Milk", "TREE  NUTS", "wheat"],
+    )
+    decision = enforce_profile_on_menu_args(
+        {"restaurant_id": "R001", "exclude_allergens": ["peanut", "Eggs", "soya", "dairy"]},
+        profile,  # type: ignore[arg-type]
+    )
+    assert decision.allowed is True
+    assert decision.sanitized_args["exclude_allergens"] == [
+        "peanut",
+        "egg",
+        "soy",
+        "dairy",
+        "tree_nut",
+        "gluten",
+    ]
+
+    raw_menu = {
+        "restaurant_id": "R001",
+        "total": 4,
+        "items": [
+            {"id": "D_PEANUT", "veg_type": "veg", "jain_friendly": True, "allergens": ["peanut"]},
+            {"id": "D_ALIAS_MILK", "veg_type": "veg", "jain_friendly": True, "allergens": ["Milk"]},
+            {"id": "D_ALIAS_NUT", "veg_type": "veg", "jain_friendly": True, "allergens": ["tree nuts"]},
+            {"id": "D_SAFE", "veg_type": "veg", "jain_friendly": True, "allergens": []},
+        ],
+    }
+    filtered = filter_menu_items_for_profile(raw_menu, profile)  # type: ignore[arg-type]
+    assert [i["id"] for i in filtered["items"]] == ["D_SAFE"]
+    assert filtered["filtered_by_profile_guardrail"] == 3

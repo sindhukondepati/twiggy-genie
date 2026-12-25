@@ -7,6 +7,25 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 SEED_DATA_DIR = BACKEND_DIR / "data" / "seed"
 
 
+MIN_JWT_SECRET_BYTES = 32
+_PRODUCTION_ENV_NAMES = frozenset({"production", "prod"})
+_KNOWN_PLACEHOLDER_JWT_SECRETS = frozenset(
+    {
+        "replace-with-a-strong-random-secret-key",
+        "replace-with-a-strong-random-secret",
+        "change-me",
+        "change_me",
+        "changeme",
+        "secret",
+        "your-secret-key",
+        "jwt-secret",
+        "default-secret",
+        "supersecret",
+        "dev-secret",
+    }
+)
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -81,6 +100,32 @@ class Settings(BaseSettings):
         defaults = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
         cors = self.get_cors_origins()
         return list(dict.fromkeys(defaults + cors))
+
+    def validate_jwt_secret(self) -> str:
+        """Validate JWT_SECRET_KEY without ever including secret values in errors.
+
+        In production (`APP_ENV=production` or `prod`), rejects missing, blank,
+        known placeholder, or weak (< 32 UTF-8 bytes) secrets. Non-production
+        environments continue working with any explicitly configured non-empty secret.
+        """
+        secret = self.jwt_secret_key
+        if not secret or not secret.strip():
+            raise ValueError("JWT_SECRET_KEY must not be empty.")
+
+        if self.app_env.strip().lower() in _PRODUCTION_ENV_NAMES:
+            normalized = secret.strip().lower()
+            if (
+                normalized in _KNOWN_PLACEHOLDER_JWT_SECRETS
+                or normalized.startswith("replace-with-")
+            ):
+                raise ValueError(
+                    "JWT_SECRET_KEY must not use a placeholder or default value in production."
+                )
+            if len(secret.encode("utf-8")) < MIN_JWT_SECRET_BYTES:
+                raise ValueError(
+                    f"JWT_SECRET_KEY must be at least {MIN_JWT_SECRET_BYTES} bytes in production."
+                )
+        return secret
 
     model_config = SettingsConfigDict(
         env_file=BACKEND_DIR / ".env",

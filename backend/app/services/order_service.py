@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -11,6 +13,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import get_settings
 from app.models import Cart, CartItem, Order, OrderConfirmation, OrderItem, Restaurant, User
+from app.schemas.cart import CartResponse
 from app.schemas.order import (
     HighValueConfirmationResponse,
     OrderItemResponse,
@@ -90,6 +93,27 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 def _supports_for_update(db: Session) -> bool:
     return db.bind is not None and db.bind.dialect.name == "postgresql"
+
+
+def _compute_cart_snapshot_hash(cart_view: CartResponse) -> str:
+    """Compute a deterministic SHA-256 digest of restaurant, dish IDs, quantities, and unit prices."""
+    canonical = {
+        "restaurant_id": cart_view.restaurant_id,
+        "items": sorted(
+            (
+                {
+                    "dish_id": item.dish_id,
+                    "quantity": item.quantity,
+                    "unit_price": item.unit_price,
+                }
+                for item in cart_view.items
+            ),
+            key=lambda row: row["dish_id"],
+        ),
+        "total_amount": cart_view.total_amount,
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _build_timestamps(order: Order) -> OrderTimestampsResponse:
@@ -188,6 +212,7 @@ def create_order_preview(db: Session, user: User) -> OrderPreviewResponse:
         confirmation_type="standard",
         status="pending",
         quoted_total=cart_view.total_amount,
+        cart_snapshot_hash=_compute_cart_snapshot_hash(cart_view),
         confirmation_token=secrets.token_urlsafe(32),
         expires_at=expires_at,
     )
@@ -277,10 +302,16 @@ def create_high_value_confirmation(
     if preview.cart_id is not None and cart_view.id != preview.cart_id:
         db.rollback()
         raise OrderConflictError("Active cart does not match the previewed cart.")
-    if cart_view.total_amount != preview.quoted_total:
+    current_snapshot_hash = _compute_cart_snapshot_hash(cart_view)
+    if (
+        cart_view.total_amount != preview.quoted_total
+        or not preview.cart_snapshot_hash
+        or current_snapshot_hash != preview.cart_snapshot_hash
+    ):
         db.rollback()
         raise OrderConflictError(
-            "Cart contents or prices have changed since preview. Please generate a new order preview."
+            "Cart contents or prices have changed since preview. Please generate a new order preview.",
+            code="CART_SNAPSHOT_MISMATCH",
         )
     if cart_view.total_amount <= threshold:
         db.rollback()
@@ -312,6 +343,7 @@ def create_high_value_confirmation(
         confirmation_type="high_value",
         status="pending",
         quoted_total=cart_view.total_amount,
+        cart_snapshot_hash=current_snapshot_hash,
         confirmation_token=secrets.token_urlsafe(32),
         reason=f"Secondary explicit confirmation for order total ₹{cart_view.total_amount} > ₹{threshold:,}.",
         expires_at=hv_expires_at,
@@ -389,10 +421,16 @@ def place_order_from_confirmation(
         db.rollback()
         raise OrderConflictError("Active cart does not match the previewed cart.")
 
-    if cart_view.total_amount != confirmation.quoted_total:
+    current_snapshot_hash = _compute_cart_snapshot_hash(cart_view)
+    if (
+        cart_view.total_amount != confirmation.quoted_total
+        or not confirmation.cart_snapshot_hash
+        or current_snapshot_hash != confirmation.cart_snapshot_hash
+    ):
         db.rollback()
         raise OrderConflictError(
-            "Cart contents or prices have changed since preview. Please generate a new order preview."
+            "Cart contents or prices have changed since preview. Please generate a new order preview.",
+            code="CART_SNAPSHOT_MISMATCH",
         )
 
     # Server-enforced high-value gate: authoritative DB total > ₹2,000 requires a distinct
@@ -436,10 +474,14 @@ def place_order_from_confirmation(
                 "High-value confirmation does not match the active cart.",
                 code="HIGH_VALUE_CONFIRMATION_MISMATCH",
             )
-        if hv_confirmation.quoted_total != cart_view.total_amount:
+        if (
+            hv_confirmation.quoted_total != cart_view.total_amount
+            or not hv_confirmation.cart_snapshot_hash
+            or hv_confirmation.cart_snapshot_hash != current_snapshot_hash
+        ):
             db.rollback()
             raise OrderConflictError(
-                "Cart prices changed after high-value confirmation. Please confirm again.",
+                "Cart contents or prices changed after high-value confirmation. Please confirm again.",
                 code="HIGH_VALUE_CONFIRMATION_PRICE_DRIFT",
             )
         if hv_confirmation.status != "pending" or hv_confirmation.order_id is not None:

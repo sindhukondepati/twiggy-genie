@@ -45,10 +45,7 @@ def _get_jwt_algorithm() -> str:
 
 
 def _get_jwt_secret() -> str:
-    secret = get_settings().jwt_secret_key
-    if not secret or not secret.strip():
-        raise ValueError("JWT_SECRET_KEY must not be empty.")
-    return secret
+    return get_settings().validate_jwt_secret()
 
 
 def create_access_token(

@@ -12,7 +12,7 @@ import {
 import { useCartStore } from "../store/useCartStore";
 import { useChatStore } from "../store/useChatStore";
 import type { OrderPreviewResponse } from "../types/api";
-import { formatDateTime, formatINR, HIGH_VALUE_THRESHOLD } from "../utils/format";
+import { formatDateTime, formatINR } from "../utils/format";
 
 export function CheckoutPage() {
   const navigate = useNavigate();
@@ -48,7 +48,11 @@ export function CheckoutPage() {
     void loadPreview();
   }, [loadPreview]);
 
-  const isHighValue = Boolean(preview && preview.total_amount > HIGH_VALUE_THRESHOLD);
+  const isHighValue = Boolean(preview?.requires_high_value_confirmation);
+  const thresholdLabel =
+    typeof preview?.high_value_threshold === "number"
+      ? formatINR(preview.high_value_threshold)
+      : "the high-value threshold";
   const canPlace = Boolean(
     preview && confirmedStandard && (!isHighValue || confirmedHighValue) && !isPlacing
   );
@@ -219,7 +223,7 @@ export function CheckoutPage() {
               <div className="rounded-lg border border-amber-300 bg-amber-50 p-3">
                 <p className="mb-2 inline-flex items-center gap-1.5 text-xs font-bold text-amber-900">
                   <ShieldAlert className="h-4 w-4" />
-                  High-value order protection (total exceeds {formatINR(HIGH_VALUE_THRESHOLD)})
+                  High-value order protection (total exceeds {thresholdLabel})
                 </p>
                 <label className="flex cursor-pointer items-start gap-2.5 text-xs font-medium text-amber-950">
                   <input
@@ -230,7 +234,7 @@ export function CheckoutPage() {
                   />
                   <span>
                     I provide my additional explicit approval to place this order above{" "}
-                    {formatINR(HIGH_VALUE_THRESHOLD)}.
+                    {thresholdLabel}.
                   </span>
                 </label>
               </div>

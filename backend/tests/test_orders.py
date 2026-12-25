@@ -572,3 +572,129 @@ def test_high_value_secondary_confirmation_mismatch_rejected(seeded_app) -> None
         )
         assert mismatch.status_code == 409
         assert mismatch.json()["code"] == "HIGH_VALUE_CONFIRMATION_MISMATCH"
+
+
+def test_order_confirmation_rejects_item_swap_qty_change_and_offsetting_price_drift(
+    seeded_app, db_session: Session
+) -> None:
+    """Preview snapshot hash blocks item swaps, qty swaps, offsetting unit-price drift, and null hashes."""
+    from app.models import CartItem
+
+    with TestClient(seeded_app) as client:
+        headers = _create_user_headers(client, "snapshot@example.com")
+
+        # Set D0001 and D0005 to equal price ₹200 so swaps keep total_amount identical.
+        d1 = db_session.get(Dish, "D0001")
+        d5 = db_session.get(Dish, "D0005")
+        assert d1 is not None and d5 is not None
+        d1.price = 200
+        d5.price = 200
+        db_session.commit()
+
+        # 1. Item swap with IDENTICAL total (1×D0001 ₹200 -> 1×D0005 ₹200).
+        p_swap = _add_to_cart_and_preview(client, headers, dish_id="D0001", quantity=1)
+        assert p_swap["total_amount"] == 200
+        item_row = db_session.scalar(select(CartItem).where(CartItem.cart_id == p_swap["cart_id"]))
+        assert item_row is not None
+        assert client.delete(f"/cart/items/{item_row.id}", headers=headers).status_code == 200
+        assert client.post("/cart/items", json={"dish_id": "D0005", "quantity": 1}, headers=headers).status_code == 201
+        swap_res = client.post("/orders", json={"confirmation_id": p_swap["confirmation_id"]}, headers=headers)
+        assert swap_res.status_code == 409
+        assert swap_res.json()["code"] == "CART_SNAPSHOT_MISMATCH"
+
+        # 2. Quantity change with IDENTICAL total (2×D0001 + 1×D0005 -> 1×D0001 + 2×D0005 = ₹600).
+        assert client.post("/cart/items", json={"dish_id": "D0001", "quantity": 2}, headers=headers).status_code == 201
+        p_qty = client.post("/orders/preview", headers=headers).json()
+        assert p_qty["total_amount"] == 600
+        rows = {
+            r.dish_id: r
+            for r in db_session.scalars(select(CartItem).where(CartItem.cart_id == p_qty["cart_id"])).all()
+        }
+        assert client.patch(f"/cart/items/{rows['D0001'].id}", json={"quantity": 1}, headers=headers).status_code == 200
+        assert client.patch(f"/cart/items/{rows['D0005'].id}", json={"quantity": 2}, headers=headers).status_code == 200
+        qty_res = client.post("/orders", json={"confirmation_id": p_qty["confirmation_id"]}, headers=headers)
+        assert qty_res.status_code == 409
+        assert qty_res.json()["code"] == "CART_SNAPSHOT_MISMATCH"
+
+        # 3. Offsetting unit-price drift with IDENTICAL total (1×₹200 + 2×₹200 -> 1×₹300 + 2×₹150 = ₹600).
+        p_drift = client.post("/orders/preview", headers=headers).json()
+        assert p_drift["total_amount"] == 600
+        d1 = db_session.get(Dish, "D0001")
+        d5 = db_session.get(Dish, "D0005")
+        assert d1 is not None and d5 is not None
+        d1.price = 300
+        d5.price = 150
+        db_session.commit()
+        drift_res = client.post("/orders", json={"confirmation_id": p_drift["confirmation_id"]}, headers=headers)
+        assert drift_res.status_code == 409
+        assert drift_res.json()["code"] == "CART_SNAPSHOT_MISMATCH"
+
+        # 4. Null/missing cart_snapshot_hash fails closed (cannot bypass snapshot verification).
+        p_null = client.post("/orders/preview", headers=headers).json()
+        conf_null = db_session.get(OrderConfirmation, p_null["confirmation_id"])
+        assert conf_null is not None and conf_null.cart_snapshot_hash is not None
+        conf_null.cart_snapshot_hash = None
+        db_session.commit()
+        null_res = client.post("/orders", json={"confirmation_id": p_null["confirmation_id"]}, headers=headers)
+        assert null_res.status_code == 409
+        assert null_res.json()["code"] == "CART_SNAPSHOT_MISMATCH"
+
+        # 5. Unchanged cart with valid snapshot succeeds.
+        p_ok = client.post("/orders/preview", headers=headers).json()
+        ok_res = client.post("/orders", json={"confirmation_id": p_ok["confirmation_id"]}, headers=headers)
+        assert ok_res.status_code == 201
+        assert ok_res.json()["total_amount"] == 600
+
+
+def test_high_value_confirmation_rejects_offsetting_price_drift_same_total(
+    seeded_app, db_session: Session
+) -> None:
+    """High-value secondary confirmation also rejects offsetting unit-price changes even if total stays ₹2,400."""
+    with TestClient(seeded_app) as client:
+        headers = _create_user_headers(client, "hv_snapshot@example.com")
+        d1 = db_session.get(Dish, "D0001")
+        d5 = db_session.get(Dish, "D0005")
+        assert d1 is not None and d5 is not None
+        d1.price = 300
+        d5.price = 300
+        db_session.commit()
+
+        assert client.post("/cart/items", json={"dish_id": "D0001", "quantity": 4}, headers=headers).status_code == 201
+        assert client.post("/cart/items", json={"dish_id": "D0005", "quantity": 4}, headers=headers).status_code == 201
+        preview = client.post("/orders/preview", headers=headers).json()
+        assert preview["total_amount"] == 2400
+        assert preview["requires_high_value_confirmation"] is True
+
+        hv = client.post(
+            "/orders/confirm-high-value",
+            json={"confirmation_id": preview["confirmation_id"]},
+            headers=headers,
+        ).json()
+
+        # Offset prices: 4×₹350 + 4×₹250 = ₹2,400 (identical total, different unit prices!).
+        d1 = db_session.get(Dish, "D0001")
+        d5 = db_session.get(Dish, "D0005")
+        assert d1 is not None and d5 is not None
+        d1.price = 350
+        d5.price = 250
+        db_session.commit()
+
+        blocked_hv = client.post(
+            "/orders/confirm-high-value",
+            json={"confirmation_id": preview["confirmation_id"]},
+            headers=headers,
+        )
+        assert blocked_hv.status_code == 409
+        assert blocked_hv.json()["code"] == "CART_SNAPSHOT_MISMATCH"
+
+        blocked_place = client.post(
+            "/orders",
+            json={
+                "confirmation_id": preview["confirmation_id"],
+                "high_value_confirmation_id": hv["high_value_confirmation_id"],
+            },
+            headers=headers,
+        )
+        assert blocked_place.status_code == 409
+        assert blocked_place.json()["code"] == "CART_SNAPSHOT_MISMATCH"
+        assert db_session.scalar(select(func.count(Order.id))) == 0

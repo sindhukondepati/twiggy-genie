@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 def create_app(session_factory: Callable[[], Session] | None = None) -> FastAPI:
     """Create and configure the FastAPI application instance with mounted `/mcp`."""
     settings = get_settings()
+    settings.validate_jwt_secret()
     active_session_factory = session_factory or SessionLocal
     mcp_server, mcp_asgi_app = create_mcp_server(session_factory=active_session_factory)
 

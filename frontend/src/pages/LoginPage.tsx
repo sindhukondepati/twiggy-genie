@@ -114,7 +114,11 @@ export function LoginPage() {
 
         <p className="mt-6 text-center text-sm text-stone-600">
           Don&apos;t have an account?{" "}
-          <Link to="/signup" className="font-semibold text-orange-600 hover:text-orange-700">
+          <Link
+            to="/signup"
+            onClick={clearError}
+            className="font-semibold text-orange-600 hover:text-orange-700"
+          >
             Create one
           </Link>
         </p>

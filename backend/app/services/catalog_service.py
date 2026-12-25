@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlalchemy import exists, func, not_, select
 from sqlalchemy.orm import Session
 
+from app.core.allergens import normalize_allergen_name
 from app.models import Dish, Restaurant
 from app.schemas.catalog import DeliveryETAResponse, DishResponse, MenuResponse, RestaurantListResponse, RestaurantResponse
 from app.services.eta_service import build_delivery_eta
@@ -170,7 +171,7 @@ def _normalize_allergen_filters(raw_allergens: list[str] | None) -> set[str]:
     result: set[str] = set()
     for entry in raw_allergens:
         for part in entry.split(","):
-            cleaned = part.strip().lower()
+            cleaned = normalize_allergen_name(part)
             if cleaned:
                 result.add(cleaned)
     return result
@@ -227,7 +228,7 @@ def get_restaurant_menu(
         dishes = [
             dish
             for dish in dishes
-            if not (excluded & {a.strip().lower() for a in (dish.allergens or [])})
+            if not (excluded & {normalize_allergen_name(a) for a in (dish.allergens or []) if a.strip()})
         ]
 
     total = len(dishes)

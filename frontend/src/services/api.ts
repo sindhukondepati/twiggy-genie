@@ -331,12 +331,21 @@ export interface AgentStreamCallbacks {
   onToken?: (chunk: string) => void;
   onDone?: (response: AgentChatResponse) => void;
   onError?: (message: string, statusCode?: number) => void;
+  onIncomplete?: () => void;
 }
+
+export interface StreamAgentChatOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export const DEFAULT_CHAT_STREAM_TIMEOUT_MS = 90_000;
 
 export async function streamAgentChat(
   message: string,
   conversationId: string | null | undefined,
-  callbacks: AgentStreamCallbacks
+  callbacks: AgentStreamCallbacks,
+  options: StreamAgentChatOptions = {}
 ): Promise<void> {
   const token = getStoredToken();
   const headers: Record<string, string> = {
@@ -350,85 +359,144 @@ export async function streamAgentChat(
   const body: { message: string; conversation_id?: string } = { message };
   if (conversationId) body.conversation_id = conversationId;
 
-  const response = await fetch(`${apiBaseUrl}/agent/chat/stream`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-  });
+  const controller = new AbortController();
+  const externalSignal = options.signal;
+  let timedOut = false;
 
-  if (response.status === 401) {
-    setStoredToken(null);
-    unauthorizedHandler?.();
-    throw new Error("Your session has expired. Please sign in again.");
-  }
-
-  if (!response.ok) {
-    let messageText = `Request failed (${response.status}).`;
-    try {
-      const errJson = (await response.json()) as { detail?: string };
-      if (errJson?.detail) messageText = errJson.detail;
-    } catch {
-      // Keep fallback message
-    }
-    throw new Error(messageText);
-  }
-
-  if (!response.body) {
-    throw new Error("Streaming response body is unavailable.");
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  const processBlock = (block: string) => {
-    const lines = block.split("\n");
-    let eventName = "message";
-    const dataLines: string[] = [];
-    for (const rawLine of lines) {
-      const line = rawLine.trimEnd();
-      if (line.startsWith("event:")) {
-        eventName = line.slice(6).trim();
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trim());
-      }
-    }
-    if (!dataLines.length) return;
-    const rawData = dataLines.join("\n");
-    try {
-      const parsed = JSON.parse(rawData);
-      if (eventName === "meta") {
-        callbacks.onMeta?.(parsed as StreamMetaEvent);
-      } else if (eventName === "tool_call") {
-        callbacks.onToolCall?.(parsed as AgentToolCallTrace);
-      } else if (eventName === "token") {
-        callbacks.onToken?.(String((parsed as { text?: string }).text ?? ""));
-      } else if (eventName === "done") {
-        callbacks.onDone?.(parsed as AgentChatResponse);
-      } else if (eventName === "error") {
-        const errObj = parsed as { error?: string; status_code?: number };
-        callbacks.onError?.(errObj.error ?? "Assistant stream error.", errObj.status_code);
-      }
-    } catch {
-      // Ignore malformed SSE frame
-    }
+  const onExternalAbort = () => {
+    controller.abort();
   };
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-    let sepIndex = buffer.indexOf("\n\n");
-    while (sepIndex !== -1) {
-      const block = buffer.slice(0, sepIndex);
-      buffer = buffer.slice(sepIndex + 2);
-      if (block.trim()) {
-        processBlock(block);
-      }
-      sepIndex = buffer.indexOf("\n\n");
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
   }
-  if (buffer.trim()) {
-    processBlock(buffer);
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CHAT_STREAM_TIMEOUT_MS;
+  const timeoutId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let sawDone = false;
+  let sawError = false;
+
+  try {
+    const response = await fetch(`${apiBaseUrl}/agent/chat/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (response.status === 401) {
+      setStoredToken(null);
+      unauthorizedHandler?.();
+      throw new Error("Your session has expired. Please sign in again.");
+    }
+
+    if (!response.ok) {
+      let messageText = `Request failed (${response.status}).`;
+      try {
+        const errJson = (await response.json()) as { detail?: string };
+        if (errJson?.detail) messageText = errJson.detail;
+      } catch {
+        // Keep fallback message
+      }
+      throw new Error(messageText);
+    }
+
+    if (!response.body) {
+      throw new Error("Streaming response body is unavailable.");
+    }
+
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    const processBlock = (block: string) => {
+      if (controller.signal.aborted) return;
+      const lines = block.split("\n");
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const rawLine of lines) {
+        const line = rawLine.trimEnd();
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (!dataLines.length) return;
+      const rawData = dataLines.join("\n");
+      try {
+        const parsed = JSON.parse(rawData);
+        if (eventName === "meta") {
+          callbacks.onMeta?.(parsed as StreamMetaEvent);
+        } else if (eventName === "tool_call") {
+          callbacks.onToolCall?.(parsed as AgentToolCallTrace);
+        } else if (eventName === "token") {
+          callbacks.onToken?.(String((parsed as { text?: string }).text ?? ""));
+        } else if (eventName === "done") {
+          sawDone = true;
+          callbacks.onDone?.(parsed as AgentChatResponse);
+        } else if (eventName === "error") {
+          sawError = true;
+          const errObj = parsed as { error?: string; status_code?: number };
+          callbacks.onError?.(errObj.error ?? "Assistant stream error.", errObj.status_code);
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done || controller.signal.aborted) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let sepIndex = buffer.indexOf("\n\n");
+      while (sepIndex !== -1) {
+        const block = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+        if (block.trim()) {
+          processBlock(block);
+        }
+        sepIndex = buffer.indexOf("\n\n");
+      }
+    }
+    if (!controller.signal.aborted && buffer.trim()) {
+      processBlock(buffer);
+    }
+    if (!controller.signal.aborted && !sawDone && !sawError) {
+      callbacks.onIncomplete?.();
+    }
+  } catch (err) {
+    if (timedOut) {
+      throw new Error("Assistant response timed out. Please try again.");
+    }
+    if (externalSignal?.aborted) {
+      const abortErr = new Error("Stream aborted.");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+    if (reader) {
+      if (controller.signal.aborted) {
+        void reader.cancel().catch(() => undefined);
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Already released
+      }
+    }
   }
 }

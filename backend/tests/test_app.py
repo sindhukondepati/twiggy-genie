@@ -71,6 +71,7 @@ def test_cors_rejects_wildcard_and_restricts_production_default(
 
     monkeypatch.delenv("CORS_ORIGINS", raising=False)
     monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET_KEY", "p" * 40)
     get_settings.cache_clear()
     try:
         assert get_settings().get_cors_origins() == []

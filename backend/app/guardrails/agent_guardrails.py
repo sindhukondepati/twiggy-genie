@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.agent.memory import ConversationSession
+from app.core.allergens import normalize_allergen_name
 from app.core.config import get_settings
 from app.guardrails.untrusted_data import UNTRUSTED_DATA_NOTICE
 from app.models import UserProfile
@@ -149,14 +150,19 @@ def enforce_profile_on_menu_args(
     updated = dict(args)
     events: list[str] = []
 
-    profile_allergens = [a.strip().lower() for a in (profile.allergens or []) if a.strip()]
+    profile_allergens = list(
+        dict.fromkeys(
+            normalize_allergen_name(a) for a in (profile.allergens or []) if a.strip()
+        )
+    )
     requested = updated.get("exclude_allergens")
     if requested is None:
-        merged_allergens = list(dict.fromkeys(profile_allergens))
+        merged_allergens = list(profile_allergens)
     elif isinstance(requested, list):
         merged_allergens = list(
             dict.fromkeys(
-                [str(a).strip().lower() for a in requested if str(a).strip()] + profile_allergens
+                [normalize_allergen_name(str(a)) for a in requested if str(a).strip()]
+                + profile_allergens
             )
         )
     else:
@@ -311,7 +317,9 @@ def filter_menu_items_for_profile(
     if not isinstance(items, list):
         return result
 
-    profile_allergens = {a.strip().lower() for a in (profile.allergens or []) if a.strip()}
+    profile_allergens = {
+        normalize_allergen_name(a) for a in (profile.allergens or []) if a.strip()
+    }
     diet = profile.diet
     safe_items: list[dict[str, Any]] = []
     removed_count = 0
@@ -321,7 +329,9 @@ def filter_menu_items_for_profile(
             continue
         veg_type = item.get("veg_type")
         jain_friendly = bool(item.get("jain_friendly", False))
-        dish_allergens = {str(a).strip().lower() for a in (item.get("allergens") or [])}
+        dish_allergens = {
+            normalize_allergen_name(str(a)) for a in (item.get("allergens") or []) if str(a).strip()
+        }
 
         if diet == "jain" and (veg_type != "veg" or not jain_friendly):
             removed_count += 1
@@ -345,17 +355,92 @@ def filter_menu_items_for_profile(
     return filtered
 
 
+_COMPACT_DISH_COLS: tuple[str, ...] = (
+    "id",
+    "name",
+    "veg",
+    "jain",
+    "spice",
+    "allergens",
+    "price",
+    "prep",
+    "rating",
+)
+
+
+def _compact_catalog_payload_for_llm(tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Project catalog payloads into a compact LLM view without mutating the MCP result.
+
+    Preserves all dish fields required for safe ordering (id, name, veg_type,
+    jain_friendly, spice_level, allergens, price, prep_minutes, rating) and
+    verbatim restaurant descriptions inside the outer <untrusted_data> tag while
+    removing duplicated inner security notices and redundant keys.
+    """
+    compact: dict[str, Any] = {
+        k: v
+        for k, v in payload.items()
+        if k not in ("security_notice", "data_trust")
+    }
+    items = compact.get("items")
+    if isinstance(items, list) and compact.get("total") == len(items):
+        compact.pop("limit", None)
+        compact.pop("offset", None)
+
+    if tool_name == "get_menu" and isinstance(items, list):
+        rows = [
+            [
+                item.get("id"),
+                item.get("name"),
+                item.get("veg_type"),
+                item.get("jain_friendly"),
+                item.get("spice_level"),
+                item.get("allergens") or [],
+                item.get("price"),
+                item.get("prep_minutes"),
+                item.get("rating"),
+            ]
+            for item in items
+            if isinstance(item, dict)
+        ]
+        compact.pop("items", None)
+        compact["cols"] = list(_COMPACT_DISH_COLS)
+        compact["rows"] = rows
+    elif tool_name == "search_restaurants" and isinstance(items, list):
+        compact["items"] = [
+            {
+                k: item[k]
+                for k in (
+                    "id",
+                    "name",
+                    "city",
+                    "cuisine",
+                    "description",
+                    "rating",
+                    "open_hours",
+                    "is_open",
+                    "price_band",
+                )
+                if k in item
+            }
+            for item in items
+            if isinstance(item, dict)
+        ]
+
+    return compact
+
+
 def wrap_untrusted_tool_result_for_llm(tool_name: str, payload: dict[str, Any]) -> str:
-    """Delimit untrusted catalog outputs cleanly before supplying them to Gemini."""
-    serialized = json.dumps(payload, ensure_ascii=False, default=str)
+    """Delimit untrusted catalog outputs cleanly before supplying them to the LLM."""
     if tool_name in CATALOG_TOOLS:
+        projected = _compact_catalog_payload_for_llm(tool_name, payload)
+        serialized = json.dumps(projected, ensure_ascii=False, default=str)
         return (
             f"{UNTRUSTED_DATA_NOTICE}\n"
             f'<untrusted_data source="{tool_name}">\n'
             f"{serialized}\n"
             f"</untrusted_data>"
         )
-    return serialized
+    return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 def scrub_secrets(text: str) -> str:

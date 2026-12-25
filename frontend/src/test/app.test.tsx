@@ -423,6 +423,8 @@ describe("Twiggy Genie Frontend (Phase 7)", () => {
       delivery_lat: 12.9756,
       delivery_lng: 77.6066,
       eta: MOCK_CART.eta,
+      requires_high_value_confirmation: true,
+      high_value_threshold: 2000,
     };
     vi.spyOn(api, "createOrderPreview").mockResolvedValueOnce(highValuePreview);
     const hvConfirmSpy = vi.spyOn(api, "confirmHighValueOrder").mockResolvedValueOnce({
@@ -710,5 +712,216 @@ describe("Twiggy Genie Frontend (Phase 7)", () => {
     expect(useChatStore.getState().messages).toHaveLength(1);
     expect(useChatStore.getState().requiresConfirmation).toBe(true);
     expect(useChatStore.getState().confirmationId).toBe("conf-fail");
+  });
+
+  it("15. does not leave user partially authenticated when fetchProfile fails during login or signup", async () => {
+    vi.spyOn(api, "login").mockResolvedValueOnce({
+      access_token: "jwt-bad-profile",
+      token_type: "bearer",
+      expires_in: 3600,
+      user: MOCK_USER,
+    });
+    vi.spyOn(api, "fetchProfile").mockRejectedValueOnce(new Error("Profile service unavailable."));
+
+    await expect(
+      useAuthStore.getState().login({ email: "priya@example.com", password: "StrongPassword123!" })
+    ).rejects.toThrow(/profile service unavailable/i);
+
+    expect(api.getStoredToken()).toBeNull();
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(useAuthStore.getState().user).toBeNull();
+    expect(useAuthStore.getState().profile).toBeNull();
+    expect(useAuthStore.getState().isLoading).toBe(false);
+    expect(useAuthStore.getState().error).toMatch(/profile service unavailable/i);
+
+    vi.spyOn(api, "signup").mockResolvedValueOnce({
+      access_token: "jwt-bad-signup-profile",
+      token_type: "bearer",
+      expires_in: 3600,
+      user: MOCK_USER,
+    });
+    vi.spyOn(api, "fetchProfile").mockRejectedValueOnce(new Error("Profile init failed."));
+
+    await expect(
+      useAuthStore.getState().signup({
+        full_name: "Priya Sharma",
+        email: "priya@example.com",
+        password: "StrongPassword123!",
+      })
+    ).rejects.toThrow(/profile init failed/i);
+
+    expect(api.getStoredToken()).toBeNull();
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(useAuthStore.getState().user).toBeNull();
+    expect(useAuthStore.getState().profile).toBeNull();
+  });
+
+  it("16. aborts in-flight chat stream on logout and isolates new session state", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const deferred: { resolve: ((value: Response) => void) | null } = { resolve: null };
+
+    vi.spyOn(globalThis, "fetch").mockImplementationOnce((_url, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve, reject) => {
+        deferred.resolve = resolve;
+        capturedSignal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    });
+
+    useAuthStore.setState({ token: "jwt-a", user: MOCK_USER, profile: MOCK_PROFILE });
+    const sendPromise = useChatStore.getState().sendMessage("User A secret query");
+    await waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(useChatStore.getState().isSending).toBe(true);
+
+    useAuthStore.getState().logout();
+    expect(capturedSignal?.aborted).toBe(true);
+    await sendPromise;
+
+    // Even if a late response were resolved, User B's state stays empty.
+    deferred.resolve?.(
+      new Response(
+        'event: done\ndata: {"conversation_id":"conv-stale","reply":"Stale User A reply","tool_calls":[],"requires_confirmation":true,"confirmation_id":"conf-stale","requires_high_value_confirmation":true,"guardrail_events":[]}\n\n',
+        { status: 200, headers: { "Content-Type": "text/event-stream" } }
+      )
+    );
+    expect(useChatStore.getState().messages).toEqual([]);
+    expect(useChatStore.getState().conversationId).toBeNull();
+    expect(useChatStore.getState().confirmationId).toBeNull();
+    expect(useChatStore.getState().isSending).toBe(false);
+    expect(useChatStore.getState().error).toBeNull();
+  });
+
+  it("16b. times out a stalled streamAgentChat request cleanly", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementationOnce((_url, init) => {
+      const sig = init?.signal;
+      return new Promise<Response>((_resolve, reject) => {
+        sig?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    });
+
+    await expect(
+      api.streamAgentChat("Hello", null, {}, { timeoutMs: 25 })
+    ).rejects.toThrow(/timed out/i);
+  });
+
+  it("17. stops Thinking state safely when SSE closes without done or error event", async () => {
+    const user = userEvent.setup();
+    useAuthStore.setState({ token: "jwt", user: MOCK_USER, profile: MOCK_PROFILE });
+
+    const emptyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(emptyStream, { status: 200, headers: { "Content-Type": "text/event-stream" } })
+    );
+
+    render(
+      <MemoryRouter>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    await user.type(screen.getByLabelText(/message twiggy genie/i), "Hi Genie");
+    await user.click(screen.getByRole("button", { name: /send message/i }));
+
+    expect(
+      (await screen.findAllByText(/response ended before completion/i)).length
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText("Thinking...")).not.toBeInTheDocument();
+    expect(useChatStore.getState().isSending).toBe(false);
+  });
+
+  it("18. clears stale auth error when navigating between login and signup", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "login").mockRejectedValueOnce(new Error("Invalid credentials."));
+
+    render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/signup" element={<SignupPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await user.type(screen.getByLabelText(/email address/i), "priya@example.com");
+    await user.type(screen.getByLabelText(/password/i), "wrongpass");
+    await user.click(screen.getByRole("button", { name: /sign in/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/invalid credentials/i);
+
+    await user.click(screen.getByRole("link", { name: /create one/i }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(useAuthStore.getState().error).toBeNull();
+  });
+
+  it("19. CheckoutPage trusts backend requires_high_value_confirmation over hardcoded total", async () => {
+    const basePreview: OrderPreviewResponse = {
+      confirmation_id: "conf-flag",
+      confirmation_status: "pending",
+      expires_at: "2026-12-22T15:00:00Z",
+      cart_id: "cart-1",
+      restaurant_id: "R001",
+      restaurant_name: "Chaat Hub 1",
+      items: [
+        {
+          dish_id: "D0001",
+          dish_name: "Mysore Masala Dosa",
+          quantity: 1,
+          unit_price: 500,
+          line_total: 500,
+        },
+      ],
+      item_count: 1,
+      subtotal: 500,
+      total_amount: 500,
+      delivery_address: "42 MG Road, Bengaluru",
+      delivery_lat: 12.9756,
+      delivery_lng: 77.6066,
+      eta: MOCK_CART.eta,
+      requires_high_value_confirmation: true,
+      high_value_threshold: 400,
+    };
+
+    // Case A: backend says true even though total_amount (500) <= 2000 -> MUST show 2nd checkbox.
+    vi.spyOn(api, "createOrderPreview").mockResolvedValueOnce(basePreview);
+    const { unmount } = render(
+      <MemoryRouter initialEntries={["/checkout"]}>
+        <Routes>
+          <Route path="/checkout" element={<CheckoutPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    expect(await screen.findByText(/exceeds ₹400/i)).toBeInTheDocument();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+    unmount();
+
+    // Case B: backend says false even though total_amount (2500) > 2000 -> only 1 checkbox.
+    vi.spyOn(api, "createOrderPreview").mockResolvedValueOnce({
+      ...basePreview,
+      subtotal: 2500,
+      total_amount: 2500,
+      requires_high_value_confirmation: false,
+      high_value_threshold: 3000,
+    });
+    render(
+      <MemoryRouter initialEntries={["/checkout"]}>
+        <Routes>
+          <Route path="/checkout" element={<CheckoutPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    expect(await screen.findByRole("button", { name: /place order/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    expect(screen.queryByText(/high-value order protection/i)).not.toBeInTheDocument();
   });
 });

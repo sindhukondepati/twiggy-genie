@@ -60,12 +60,19 @@ export const useAuthStore = create<AuthState>((set) => ({
     try {
       const auth = await apiLogin(payload);
       setStoredToken(auth.access_token);
-      set({ token: auth.access_token, user: auth.user, isLoading: false, error: null });
-      const profile = await fetchProfile();
-      set({ profile });
+      let profile: ProfileResponse;
+      try {
+        profile = await fetchProfile();
+      } catch (profileErr) {
+        setStoredToken(null);
+        throw profileErr;
+      }
+      runSessionResets();
+      set({ token: auth.access_token, user: auth.user, profile, isLoading: false, error: null });
     } catch (err) {
+      setStoredToken(null);
       const message = extractApiErrorMessage(err, "Invalid email or password.");
-      set({ isLoading: false, error: message });
+      set({ token: null, user: null, profile: null, isLoading: false, error: message });
       throw new Error(message);
     }
   },
@@ -75,12 +82,19 @@ export const useAuthStore = create<AuthState>((set) => ({
     try {
       const auth = await apiSignup(payload);
       setStoredToken(auth.access_token);
-      set({ token: auth.access_token, user: auth.user, isLoading: false, error: null });
-      const profile = await fetchProfile();
-      set({ profile });
+      let profile: ProfileResponse;
+      try {
+        profile = await fetchProfile();
+      } catch (profileErr) {
+        setStoredToken(null);
+        throw profileErr;
+      }
+      runSessionResets();
+      set({ token: auth.access_token, user: auth.user, profile, isLoading: false, error: null });
     } catch (err) {
+      setStoredToken(null);
       const message = extractApiErrorMessage(err, "Unable to create account.");
-      set({ isLoading: false, error: message });
+      set({ token: null, user: null, profile: null, isLoading: false, error: message });
       throw new Error(message);
     }
   },

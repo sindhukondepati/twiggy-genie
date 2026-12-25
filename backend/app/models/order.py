@@ -149,6 +149,7 @@ class OrderConfirmation(TimestampMixin, Base):
     confirmation_type: Mapped[str] = mapped_column(String(32), default="standard", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", index=True, nullable=False)
     quoted_total: Mapped[int] = mapped_column(Integer, nullable=False)
+    cart_snapshot_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     confirmation_token: Mapped[str | None] = mapped_column(
         String(128),
         unique=True,

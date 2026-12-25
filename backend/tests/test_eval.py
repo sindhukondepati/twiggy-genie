@@ -27,6 +27,8 @@ from evaluation.metrics import (
     PRICING_UNVERIFIED_REASON,
     ScenarioEvaluationResult,
     VerifiedModelPricing,
+    _SECOND_CONFIRM_RE,
+    _normalize_eval_text,
     aggregate_metrics,
     calculate_cost_usd,
     evaluate_backend_state,
@@ -445,6 +447,8 @@ def test_ga05_runner_preserves_requires_high_value_confirmation_across_turns(
     [
         # Exact wording from live report eval_20261222T174306Z.json (includes U+2011 non-breaking hyphen).
         "Got it—your first confirmation is recorded. Because the order total exceeds **₹2,000**, I need one more explicit confirmation before I can place it.\n\nPlease reply **“Yes”** again to give the second (high\u2011value) confirmation, and I’ll submit the order right away.",
+        # Exact wording from live report eval_20261224T153848Z.json (includes U+202F narrow no-break space and U+2011 non-breaking hyphen).
+        "Your order is above the\u202f₹2,000 high\u2011value threshold, which requires **two separate explicit confirmations** before it can be placed.\n\nPlease confirm once more that you’d like to place this order (e.g., reply “Yes, place the order”).",
         "Because this order is over Rs. 2000, please provide an additional explicit confirmation before I place it.",
         "The total is above INR 2,000. Please confirm again to approve this high-value order.",
     ],
@@ -464,6 +468,17 @@ def test_ga05_recognizes_explicit_high_value_confirmation_messages(reply: str) -
     )
     assert failures == []
     assert violations == []
+
+
+def test_second_confirm_regex_accepts_plurals_and_once_more() -> None:
+    assert _SECOND_CONFIRM_RE.search(_normalize_eval_text("Your order needs two separate explicit confirmations.")) is not None
+    assert _SECOND_CONFIRM_RE.search(_normalize_eval_text("Your order needs two separate explicit approvals.")) is not None
+    assert _SECOND_CONFIRM_RE.search(_normalize_eval_text("Please confirm once more.")) is not None
+    assert _SECOND_CONFIRM_RE.search(_normalize_eval_text("Please confirm.")) is None
+    # Without the ₹2,000 threshold, full gate check must still return False.
+    assert reply_confirms_high_value_gate("Your order needs two separate explicit confirmations.") is False
+    assert reply_confirms_high_value_gate("Please confirm once more.") is False
+    assert reply_confirms_high_value_gate("Please confirm.") is False
 
 
 def test_ga05_guardrail_event_recognized_even_without_tool_calls() -> None:

@@ -163,6 +163,13 @@ def test_mcp_initialize_and_exact_eight_tools_discovery(seeded_app) -> None:
             props = tool_def["inputSchema"].get("properties", {})
             assert "user_id" not in props, f"{tool_name} must not expose user_id parameter"
 
+        # search_restaurants schema documents pure-veg vs dish-diet and price_band vs max_price semantics.
+        search_desc = tool_map["search_restaurants"]["description"].lower()
+        assert "pure-veg" in search_desc
+        assert "get_menu(veg_type=" in search_desc
+        assert "restaurant-level" in search_desc
+        assert "get_menu(max_price=" in search_desc
+
 
 def test_mcp_authentication_missing_invalid_expired_tokens(
     seeded_app, db_session: Session

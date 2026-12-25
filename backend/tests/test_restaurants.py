@@ -362,3 +362,35 @@ def test_restaurant_veg_type_price_band_max_eta_and_pagination(
         assert len(page2["items"]) == 2
         assert [r["id"] for r in page1["items"]] == [r["id"] for r in full["items"][:2]]
         assert [r["id"] for r in page2["items"]] == [r["id"] for r in full["items"][2:4]]
+
+
+@pytest.mark.parametrize(
+    ("alias", "canonical"),
+    [
+        ("peanuts", "peanut"),
+        ("tree nuts", "tree_nut"),
+        ("eggs", "egg"),
+        ("milk", "dairy"),
+        ("wheat", "gluten"),
+        ("soya", "soy"),
+    ],
+)
+def test_menu_allergen_alias_normalization_matches_canonical_exclusion(
+    seeded_app, alias: str, canonical: str
+) -> None:
+    with TestClient(seeded_app) as client:
+        full_menu = client.get("/restaurants/R001/menu?limit=100").json()["items"]
+        canon_res = client.get("/restaurants/R001/menu", params={"exclude_allergens": canonical, "limit": 100})
+        alias_res = client.get("/restaurants/R001/menu", params={"exclude_allergens": alias, "limit": 100})
+        upper_res = client.get("/restaurants/R001/menu", params={"exclude_allergens": f"  {alias.upper()}  ", "limit": 100})
+
+        assert canon_res.status_code == 200
+        assert alias_res.status_code == 200
+        assert upper_res.status_code == 200
+
+        canon_ids = [d["id"] for d in canon_res.json()["items"]]
+        assert [d["id"] for d in alias_res.json()["items"]] == canon_ids
+        assert [d["id"] for d in upper_res.json()["items"]] == canon_ids
+        assert all(canonical not in d["allergens"] for d in alias_res.json()["items"])
+        # Confirm dish(es) actually existed or filter is strictly non-expanding.
+        assert len(canon_ids) <= len(full_menu)

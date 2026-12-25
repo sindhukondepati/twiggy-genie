@@ -166,11 +166,13 @@ export function ChatPage() {
                     >
                       {msg.content ? (
                         msg.content
-                      ) : (
+                      ) : isSending ? (
                         <span className="inline-flex items-center gap-2 text-stone-500">
                           <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-600" />
                           Thinking...
                         </span>
+                      ) : (
+                        <span className="text-stone-500">No response received.</span>
                       )}
                     </div>
 

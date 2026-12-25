@@ -152,10 +152,12 @@ Migrations under `backend/alembic/versions/`:
 | `0004_unique_active_cart` | Enforce at most one active cart per user via a partial unique index |
 | `0005_order_confirmation_snapshot` | Add `cart_snapshot_hash` (`VARCHAR(64)`, nullable) binding confirmations to a SHA-256 hash of exact cart contents (fail-closed for legacy `NULL` hashes or modified carts) |
 
-Current database revisions verified during M6:
+Current verified local database revisions:
 
+- **Primary local database (`twiggy_genie`):** `0005_order_confirmation_snapshot` *(existing records preserved; legacy confirmations have `NULL` `cart_snapshot_hash` values and require a fresh preview before order placement)*
 - **Evaluation database (`twiggy_genie_eval`):** `0005_order_confirmation_snapshot`
-- **Primary database (`twiggy_genie`):** `0004_unique_active_cart` *(not yet migrated to `0005_order_confirmation_snapshot`)*
+- **Test database (`twiggy_genie_test`):** Migration state not verified in this update *(automated pytest runs use isolated temporary SQLite unless `TEST_DATABASE_URL` is set)*
+- **Other / deployment environments:** Not claimed migrated — run `alembic upgrade head` against any target database before deploying this backend.
 
 ## Running the Application
 
@@ -334,7 +336,7 @@ Latest verified automated checks:
 
 ## Verified M6 Live LLM Evaluation Results
 
-Live evaluations executed against `twiggy_genie_eval` (Alembic revision `0005_order_confirmation_snapshot`) using **Groq / `openai/gpt-oss-120b`**, with `POST /agent/chat` executed strictly once per scenario (`--max-retries 0`). Primary DB `twiggy_genie` remained untouched at revision `0004_unique_active_cart`.
+Live evaluations executed against `twiggy_genie_eval` (Alembic revision `0005_order_confirmation_snapshot`) using **Groq / `openai/gpt-oss-120b`**, with `POST /agent/chat` executed strictly once per scenario (`--max-retries 0`). Primary DB `twiggy_genie` remained untouched during M6 execution (at `0004_unique_active_cart` at the time of evaluation; subsequently migrated locally to `0005_order_confirmation_snapshot`).
 
 | Run | Delay (s) | Passed | Rate-Limited (429) | Constraint Violation Rate | Total Tokens | Tool Calls | Avg Latency (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -374,7 +376,7 @@ All completed passing scenarios satisfied scenario assertions with zero safety v
 
 ## Known Limitations
 
-- **Not certified production-ready:** Primary database `twiggy_genie` is still on Alembic revision `0004_unique_active_cart` (migration `0005_order_confirmation_snapshot` has only been applied to `twiggy_genie_eval`).
+- **Not certified production-ready:** Although local `twiggy_genie` and `twiggy_genie_eval` are verified at `0005_order_confirmation_snapshot`, other environments (including `twiggy_genie_test` and any deployment target) are not assumed migrated; run `alembic upgrade head` before starting this backend against a database prior to `0005`, and regenerate previews for any legacy confirmations with `NULL` `cart_snapshot_hash`.
 - **8/40 intents not live-verified:** `IT-08` and `IT-09` were rate-limited by Groq TPM in Stage 2; `[10, 15, 20, 29, 34, 40]` are not mapped in `evaluation/scenarios.json`.
 - **No verified LLM pricing source:** Cost estimates remain `null` (`usage_only_no_pricing`).
 - **In-memory state:** `ConversationStore` and `POST /api/eval/token` rate limiting are in-memory per process and do not persist across restarts or scale horizontally.

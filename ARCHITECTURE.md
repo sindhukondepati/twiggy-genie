@@ -279,9 +279,11 @@ Key dataset constraints preserved in PostgreSQL 17:
 | `0004_unique_active_cart` | `0003_high_value_confirmations` | Partial unique index `uq_carts_user_active` enforcing one active cart per user |
 | `0005_order_confirmation_snapshot` | `0004_unique_active_cart` | Adds nullable `order_confirmations.cart_snapshot_hash` (`VARCHAR(64)`) binding confirmations to SHA-256 cart snapshots |
 
-Current verified database revisions:
+Current verified local database revisions:
+- **`twiggy_genie` (primary local DB):** `0005_order_confirmation_snapshot` *(existing records preserved; legacy confirmations have `NULL` `cart_snapshot_hash` and require a fresh preview before placement)*
 - **`twiggy_genie_eval`:** `0005_order_confirmation_snapshot`
-- **`twiggy_genie` (primary):** `0004_unique_active_cart` *(not yet migrated to `0005`)*
+- **`twiggy_genie_test`:** Migration state not verified in this update
+- **Deployment / other environments:** Not assumed migrated — apply `alembic upgrade head` before running this backend against any database prior to `0005`.
 
 ---
 
@@ -310,7 +312,7 @@ Current verified database revisions:
   - **Never replays `POST /agent/chat`** after HTTP 429 or ambiguous failures (preventing duplicate cart mutations); `--max-retries` is retained for CLI compatibility only.
   - Writes atomic incremental checkpoints to `evaluation/results/checkpoints/checkpoint_<timestamp>_<id>.json` and final reports to `evaluation/results/eval_<timestamp>.{json,md}` (offline inspection/export supported via `--inspect-checkpoint` and `--export-checkpoint`; export aggregates stored statuses without re-scoring).
   - Cost estimation remains `null` (`status: "usage_only_no_pricing"`) because no official Groq pricing source has been verified.
-- **Database isolation:** Process-level `DATABASE_URL` overrides `backend/.env` in Pydantic Settings. All M6 live evaluations run against `twiggy_genie_eval` (`0005_order_confirmation_snapshot`), leaving primary `twiggy_genie` (`0004_unique_active_cart`) untouched.
+- **Database isolation:** Process-level `DATABASE_URL` overrides `backend/.env` in Pydantic Settings. All M6 live evaluations ran against `twiggy_genie_eval` (`0005_order_confirmation_snapshot`), leaving primary `twiggy_genie` untouched during evaluation (at `0004_unique_active_cart` during M6; subsequently migrated locally to `0005_order_confirmation_snapshot`).
 
 ---
 
@@ -342,7 +344,7 @@ Current verified database revisions:
 
 ## 16. Known Limitations & Non-Production-Ready Components
 
-- **Not certified production-ready:** Primary database `twiggy_genie` remains on Alembic revision `0004_unique_active_cart` (migration `0005_order_confirmation_snapshot` is currently applied only to `twiggy_genie_eval`).
+- **Not certified production-ready:** Local `twiggy_genie` and `twiggy_genie_eval` are verified at `0005_order_confirmation_snapshot`, but test/deployment environments are not assumed migrated; run `alembic upgrade head` before deploying this backend, and note legacy confirmations with `NULL` `cart_snapshot_hash` fail closed until a fresh preview is created.
 - **In-memory state:** `ConversationStore` and `POST /api/eval/token` rate limiting are single-process in-memory stores with no persistence across restarts or multi-worker sharing.
 - **Simulated SSE streaming:** `stream_chat()` executes the full turn before emitting `48`-char reply chunks and only catches `AgentProviderError`.
 - **Unverified LLM coverage & pricing:** `IT-08` and `IT-09` remain rate-limited/unverified; 6 original intents are unmapped; Groq pricing is unverified (`usage_only_no_pricing`).
